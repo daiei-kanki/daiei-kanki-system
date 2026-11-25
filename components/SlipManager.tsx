@@ -856,10 +856,18 @@ const CartItemRow = React.memo(({
                                                     n = -n;
                                                 }
                                                 setLocalQty(n.toString());
-                                                onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, quantity: n } : pi));
+                                                onUpdateCart(p => p.map(pi => {
+                                                    if (pi.id !== item.id) return pi;
+                                                    const syncDeliv = isProvEdit && ((pi as any)._isNewRow || pi.deliveredQuantity === undefined) && !(pi as any)._deliveredManual;
+                                                    return { ...pi, quantity: n, ...(syncDeliv ? { deliveredQuantity: n } : {}) };
+                                                }));
                                             } else if (val === '') {
                                                 setLocalQty('');
-                                                onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, quantity: 0 } : pi));
+                                                onUpdateCart(p => p.map(pi => {
+                                                    if (pi.id !== item.id) return pi;
+                                                    const syncDeliv = isProvEdit && ((pi as any)._isNewRow || pi.deliveredQuantity === undefined) && !(pi as any)._deliveredManual;
+                                                    return { ...pi, quantity: 0, ...(syncDeliv ? { deliveredQuantity: 0 } : {}) };
+                                                }));
                                             } else if (val === '-') {
                                                 setLocalQty('-');
                                             }
@@ -881,9 +889,9 @@ const CartItemRow = React.memo(({
                                             if (val === '' || val === '-' || /^-?\d*$/.test(val)) {
                                                 const n = parseInt(val);
                                                 if (!isNaN(n)) {
-                                                    onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, deliveredQuantity: n } : pi));
+                                                    onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, deliveredQuantity: n, _deliveredManual: true } as any : pi));
                                                 } else if (val === '') {
-                                                    onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, deliveredQuantity: 0 } : pi));
+                                                    onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, deliveredQuantity: 0, _deliveredManual: true } as any : pi));
                                                 }
                                             }
                                         }}
@@ -1335,12 +1343,18 @@ export const SlipManager: React.FC<{
             }
         });
 
-        // 第2パス: 返品伝票を突合（historyMonth を最優先し、月跨ぎ返品でも納品残から正確に減算）
+        // 第2パス: 返品伝票および仮納品書内のマイナス出庫行を突合（historyMonth を最優先し、月跨ぎ返品でも納品残から正確に減算）
         matchingSlips.forEach(s => {
-            if (s.type === 'return') {
+            if (s.type === 'return' || s.type === 'provisional' || s.type === 'delivery') {
                 const month = s.date.slice(0, 7);
                 s.items.forEach(item => {
-                    const retQty = Math.abs(item.quantity);
+                    let retQty = 0;
+                    if (s.type === 'return') {
+                        retQty = Math.abs(item.quantity);
+                    } else {
+                        const dQty = item.deliveredQuantity !== undefined ? item.deliveredQuantity : (item.quantity || 0);
+                        if (dQty < 0) retQty = Math.abs(dQty);
+                    }
                     if (retQty <= 0) return;
                     const itemPrice = (item.appliedPrice !== undefined && item.appliedPrice !== null) ? item.appliedPrice : (item.sellingPrice || 0);
                     const targetMonth = (item as any).historyMonth || item.date?.slice(0, 7) || month;
@@ -1438,7 +1452,7 @@ export const SlipManager: React.FC<{
             : { ...item, quantity: 0, appliedPrice: price, deliveredQuantity: 0 };
         
         const baseItemId = item.originalMaterialId || (item.id && !String(item.id).startsWith('hist__') ? String(item.id).split('__')[0] : (masterItems.find(m => m.name === item.name && (m.model || '') === (item.model || '') && (m.dimensions || '') === (item.dimensions || ''))?.id || generateId()));
-        onUpdateCart(prev => [...prev, { ...itemToAdd, originalMaterialId: baseItemId, id: `${baseItemId}__${generateId()}` }]);
+        onUpdateCart(prev => [...prev, { ...itemToAdd, _isNewRow: true, originalMaterialId: baseItemId, id: `${baseItemId}__${generateId()}` } as any]);
         setItemSearchQuery(''); setShowItemSuggestions(false);
         setSelectedSuggestions(new Map());
     };
@@ -1466,7 +1480,7 @@ export const SlipManager: React.FC<{
         });
         onUpdateCart(prev => [...prev, ...itemsToAdd.map(it => {
             const baseItemId = it.originalMaterialId || (it.id && !String(it.id).startsWith('hist__') ? String(it.id).split('__')[0] : (masterItems.find(m => m.name === it.name && (m.model || '') === (it.model || '') && (m.dimensions || '') === (it.dimensions || ''))?.id || generateId()));
-            return { ...it, originalMaterialId: baseItemId, id: `${baseItemId}__${generateId()}` };
+            return { ...it, _isNewRow: true, originalMaterialId: baseItemId, id: `${baseItemId}__${generateId()}` } as any;
         })]);
         setItemSearchQuery(''); setShowItemSuggestions(false);
         setSelectedSuggestions(new Map());
@@ -1488,8 +1502,9 @@ export const SlipManager: React.FC<{
             costPrice: 0,
             appliedPrice: 0,
             deliveredQuantity: 0,
-            updatedAt: Date.now()
-        };
+            updatedAt: Date.now(),
+            _isNewRow: true
+        } as any;
         onUpdateCart(prev => [...prev, newItem]);
     }, [onUpdateCart]);
 
@@ -1597,7 +1612,8 @@ export const SlipManager: React.FC<{
                     ? ((i.orderDate && prevOrderDate && i.orderDate !== prevOrderDate) ? i.orderDate : orderDate)
                     : orderDate;
 
-                return { ...i, id: realId, quantity: qty, deliveredQuantity: finalDeliveredQty, date: finalItemDate, orderDate: finalOrderDate };
+                const { _isNewRow, _deliveredManual, ...cleanItem } = i as any;
+                return { ...cleanItem, id: realId, quantity: qty, deliveredQuantity: finalDeliveredQty, date: finalItemDate, orderDate: finalOrderDate };
             });
 
             if (activeMode === 'return') {
