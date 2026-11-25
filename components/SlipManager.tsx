@@ -556,12 +556,12 @@ const SlipPage: React.FC<{
                         })}
                     </tbody>
                 </table>
-                <div className="mt-auto pt-4 flex justify-between items-end gap-4">
+                <div className={`mt-auto ${isDetail ? 'pt-4' : 'pt-2'} flex justify-between items-end gap-4`}>
                     <div className="flex-grow">
                         {slip.note && (
-                            <div className="p-3 border-2 border-slate-300 rounded-[1rem] text-[10px] text-slate-700 min-h-[15mm]">
-                                <div className="text-[8px] font-black text-slate-400 uppercase tracking-widest mb-1 leading-none">備考 / Memo</div>
-                                <div className="whitespace-pre-wrap leading-relaxed">{slip.note}</div>
+                            <div className="p-2.5 border-2 border-slate-300 rounded-[1rem] text-[10px] text-slate-700 min-h-[14mm]">
+                                <div className="text-[8px] font-black text-slate-400 uppercase tracking-widest mb-0.5 leading-none">備考 / Memo</div>
+                                <div className="whitespace-pre-wrap leading-snug">{slip.note}</div>
                             </div>
                         )}
                     </div>
@@ -590,14 +590,14 @@ const SlipPage: React.FC<{
 
                         return (
                             <div className="border-2 border-slate-800 p-2 bg-slate-50 min-w-[200px] shadow-sm">
-                                {isMultiPageDoc && (
-                                    <div className="flex justify-between items-baseline gap-4 text-[9px] font-bold text-slate-500 border-b border-slate-200 pb-0.5 mb-1">
-                                        <span>この頁の小計 (税抜) [{docPageNum}/{docTotalPages}頁]</span>
-                                        <span className="font-mono">{fmtYen(pageTotal)}</span>
-                                    </div>
-                                )}
                                 {isDetail ? (
                                     <div className="space-y-1">
+                                        {isMultiPageDoc && (
+                                            <div className="flex justify-between items-baseline gap-4 text-[9px] font-bold text-slate-500 border-b border-slate-200 pb-0.5 mb-1">
+                                                <span>この頁の小計 (税抜) [{docPageNum}/{docTotalPages}頁]</span>
+                                                <span className="font-mono">{fmtYen(pageTotal)}</span>
+                                            </div>
+                                        )}
                                         <div className="flex justify-between text-base pt-1 font-black text-slate-900 gap-4">
                                             <span className="text-slate-700">税抜合計金額 (10%対象)</span>
                                             <span className="font-mono underline underline-offset-2 decoration-double decoration-slate-900">{fmtYen(docTotal)}</span>
@@ -605,7 +605,14 @@ const SlipPage: React.FC<{
                                     </div>
                                 ) : (
                                     <>
-                                        <div className="text-center font-bold text-[8px] border-b border-slate-300 pb-1 mb-1 text-slate-500 uppercase tracking-widest">御計算金額 (税抜)</div>
+                                        <div className="flex justify-between items-center gap-3 font-bold text-[8px] border-b border-slate-300 pb-1 mb-1 text-slate-500 uppercase tracking-widest">
+                                            <span>御計算金額 (税抜)</span>
+                                            {isMultiPageDoc && (
+                                                <span className="font-mono text-slate-600 normal-case tracking-normal">
+                                                    (この頁小計 [{docPageNum}/{docTotalPages}頁]: {fmtYen(pageTotal)})
+                                                </span>
+                                            )}
+                                        </div>
                                         <div className="text-xl font-mono font-black text-center">{fmtYen(docTotal)}</div>
                                     </>
                                 )}
@@ -615,7 +622,7 @@ const SlipPage: React.FC<{
                 </div>
 
                 {!isDetail && (
-                    <div className="pt-3 flex justify-end gap-0">
+                    <div className="pt-2 flex justify-end gap-0">
                         {isWorkSlip ? (
                             <table className="border-collapse border-2 border-slate-900 w-full text-[8px] h-24">
                                 <tbody>
