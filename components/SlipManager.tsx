@@ -442,7 +442,12 @@ const SlipPage: React.FC<{
                                     <input 
                                         type="date" 
                                         value={slip.orderDate || ''} 
-                                        onChange={(e) => onUpdateSlip?.({ orderDate: e.target.value })}
+                                        onChange={(e) => {
+                                            const v = e.target.value;
+                                            if (/^20\d{2}-\d{2}-\d{2}$/.test(v)) {
+                                                onUpdateSlip?.({ orderDate: v });
+                                            }
+                                        }}
                                         className="bg-transparent border-none outline-none focus:ring-1 focus:ring-blue-400 rounded p-0.5 text-right w-24 print:hidden cursor-pointer hover:bg-slate-50 font-mono font-bold"
                                     />
                                     <span className="hidden print:inline font-mono font-bold">{slip.orderDate || ''}</span>
@@ -453,7 +458,12 @@ const SlipPage: React.FC<{
                                 <input 
                                     type="date" 
                                     value={slip.date || ''} 
-                                    onChange={(e) => onUpdateSlip?.({ date: e.target.value })}
+                                    onChange={(e) => {
+                                        const v = e.target.value;
+                                        if (/^20\d{2}-\d{2}-\d{2}$/.test(v)) {
+                                            onUpdateSlip?.({ date: v });
+                                        }
+                                    }}
                                     className="bg-transparent border-none outline-none focus:ring-1 focus:ring-blue-400 rounded p-0.5 text-right w-24 print:hidden cursor-pointer hover:bg-slate-50 font-mono font-bold"
                                 />
                                 <span className="hidden print:inline font-mono font-bold">{slip.date || ''}</span>
@@ -2569,16 +2579,24 @@ export const SlipManager: React.FC<{
                                                 settings={settings}
                                                 pricingRules={pricingRules}
                                                 onUpdateSlip={async (updates) => {
+                                                    if (updates.date !== undefined && !/^20\d{2}-\d{2}-\d{2}$/.test(updates.date)) return;
+                                                    if (updates.orderDate !== undefined && !/^20\d{2}-\d{2}-\d{2}$/.test(updates.orderDate)) return;
+
+                                                    const normalizeGroupId = (id?: string | null) =>
+                                                        id ? id.replace(/-pg\d+$/, '').replace(/^((?:delivery|invoice)-.+)-\d+$/, '$1') : null;
                                                     const baseId = slip.id ? slip.id.replace(/-pg\d+$/, '') : null;
+                                                    const groupId = normalizeGroupId(slip.id);
                                                     const prevSlipDate = slip.date;
                                                     const prevOrderDate = slip.orderDate;
 
                                                     setPrintingSlips(prev => prev.map((s, i) => {
-                                                        const sBaseId = s.id ? s.id.replace(/-pg\d+$/, '') : null;
-                                                        const isSameSlip = baseId ? (sBaseId === baseId) : (i === idx);
+                                                        const sGroupId = normalizeGroupId(s.id);
+                                                        const isSameSlip = groupId ? (sGroupId === groupId) : (i === idx);
                                                         if (!isSameSlip) return s;
 
-                                                        const nextItems = (s.type !== 'cover' && s.items && (updates.date !== undefined || updates.orderDate !== undefined))
+                                                        // 納品明細書(delivery)・請求明細書(invoice)では右上の発行日・納品日を変えても各明細行の納品日・受注日は書き換えない
+                                                        const isStatementPage = s.type === 'delivery' || s.type === 'invoice';
+                                                        const nextItems = (s.type !== 'cover' && !isStatementPage && s.items && (updates.date !== undefined || updates.orderDate !== undefined))
                                                             ? s.items.map(it => ({
                                                                 ...it,
                                                                 ...(updates.date !== undefined ? {
