@@ -2235,7 +2235,7 @@ export const SlipManager: React.FC<{
         // 発行時点の請求書一式（現場別計算書・納品明細書・請求明細書）を「発行済請求書控え」として固定保存
         if (allDocs.length > 0) {
             const snapshotSavedAt = Date.now();
-            const snapshotPages = allDocs.slice(1).map(d => cleanForFirestore(d) as Slip);
+            const snapshotPages = allDocs.slice(1).map(d => JSON.parse(JSON.stringify(d)) as Slip);
             const safeCustKey = matchedCustomer?.id || encodeURIComponent(cName).replace(/[%\/.#$[\]]/g, '_');
 
             if (!targetSite) {
@@ -2712,26 +2712,32 @@ export const SlipManager: React.FC<{
                                                             }
                                                         }
                                                         if (slip.type === 'cover') {
-                                                            const latestCover = slips.find(s => s.id === baseId || (s.type === 'cover' && s.customerName === slip.customerName && s.constructionName === '全現場一括集計' && s.slipNumber === slip.slipNumber)) || slip;
-                                                            const p = (updates.previousBillingAmount !== undefined) ? updates.previousBillingAmount : (latestCover.previousBillingAmount || 0);
-                                                            const r = (updates.paymentReceived !== undefined) ? updates.paymentReceived : (latestCover.paymentReceived || 0);
+                                                            const rawCover = rawPrintingSlips.find(s => s.type === 'cover' && (s.id === baseId || s.slipNumber === slip.slipNumber));
+                                                            const latestCover = slips.find(s => s.id === baseId || (s.type === 'cover' && ((slip.customerId && s.customerId === slip.customerId) || s.customerName === slip.customerName || normalizeForSearch(s.customerName || '') === normalizeForSearch(slip.customerName || '')) && s.constructionName === '全現場一括集計' && s.slipNumber === slip.slipNumber));
+                                                            const baseCover = latestCover || rawCover || slip;
+                                                            const p = (updates.previousBillingAmount !== undefined) ? updates.previousBillingAmount : (baseCover.previousBillingAmount || 0);
+                                                            const r = (updates.paymentReceived !== undefined) ? updates.paymentReceived : (baseCover.paymentReceived || 0);
                                                             const cf = p - r;
-                                                            const sales = latestCover.totalAmount ?? slip.totalAmount ?? 0;
-                                                            const tax = Math.round(sales * 0.1);
+                                                            const sales = baseCover.totalAmount ?? slip.totalAmount ?? 0;
+                                                            const tax = baseCover.taxAmount ?? Math.round(sales * 0.1);
+                                                            const fullSiteSummaries = baseCover.siteSummaries || rawCover?.siteSummaries || slip.siteSummaries;
                                                             dbUpdates = {
                                                                 ...updates,
+                                                                totalAmount: sales,
+                                                                taxAmount: tax,
+                                                                ...(fullSiteSummaries ? { siteSummaries: fullSiteSummaries } : {}),
                                                                 previousBillingAmount: p,
                                                                 paymentReceived: r,
                                                                 carriedForwardAmount: cf,
                                                                 grandTotal: cf + sales + tax
                                                             };
-                                                            const { coverPageNum: _cp, coverTotalPages: _ct, ...cleanSlip } = slip as any;
+                                                            const { coverPageNum: _cp, coverTotalPages: _ct, ...cleanBaseCover } = baseCover as any;
                                                             storage.setSlipWithId(baseId, {
-                                                                ...latestCover,
-                                                                ...cleanSlip,
+                                                                ...cleanBaseCover,
+                                                                id: baseId,
                                                                 ...dbUpdates,
-                                                                ...(latestCover.snapshotPages ? { snapshotPages: latestCover.snapshotPages } : {}),
-                                                                ...(latestCover.snapshotSavedAt ? { snapshotSavedAt: latestCover.snapshotSavedAt } : {})
+                                                                ...(baseCover.snapshotPages ? { snapshotPages: baseCover.snapshotPages } : {}),
+                                                                ...(baseCover.snapshotSavedAt ? { snapshotSavedAt: baseCover.snapshotSavedAt } : {})
                                                             }).catch(console.error);
                                                         } else {
                                                             storage.updateSlip(baseId, dbUpdates).catch(console.error);
@@ -3144,7 +3150,11 @@ export const SlipManager: React.FC<{
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
                                                                         setForceDisplayPrice(false);
-                                                                        setPrintingSlips([savedCover, ...(savedCover.snapshotPages || [])]);
+                                                                        const pagesWithIds = (savedCover.snapshotPages || []).map((sp, sIdx) => ({
+                                                                            ...sp,
+                                                                            id: sp.id || `${ sp.type === 'cover' ? 'site-cover' : sp.type }-${sp.slipNumber || sIdx}-${sIdx}`
+                                                                        }));
+                                                                        setPrintingSlips([savedCover, ...pagesWithIds]);
                                                                     }}
                                                                     className="flex-1 sm:flex-none bg-amber-500 hover:bg-amber-600 text-white px-3 md:px-4 py-2.5 rounded-2xl text-[10px] font-black shadow-xl active:scale-95 transition-all flex items-center justify-center gap-1.5"
                                                                     title="発行当時に固定保存された請求書控え（明細一式）をそのまま開きます"
@@ -3203,7 +3213,11 @@ export const SlipManager: React.FC<{
                                                                                 <button
                                                                                     onClick={() => {
                                                                                         setForceDisplayPrice(false);
-                                                                                        setPrintingSlips([savedSiteCover, ...(savedSiteCover.snapshotPages || [])]);
+                                                                                        const pagesWithIds = (savedSiteCover.snapshotPages || []).map((sp, sIdx) => ({
+                                                                                            ...sp,
+                                                                                            id: sp.id || `${ sp.type === 'cover' ? 'site-cover' : sp.type }-${sp.slipNumber || sIdx}-${sIdx}`
+                                                                                        }));
+                                                                                        setPrintingSlips([savedSiteCover, ...pagesWithIds]);
                                                                                     }}
                                                                                     className="flex-1 sm:flex-none bg-amber-500 hover:bg-amber-600 text-white px-4 py-2.5 rounded-xl text-[10px] font-black shadow-md transition-all active:scale-95 flex items-center justify-center gap-1"
                                                                                     title="発行当時に固定保存された現場別明細控えをそのまま開きます"
