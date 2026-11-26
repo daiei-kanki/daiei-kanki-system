@@ -1673,6 +1673,50 @@ export const SlipManager: React.FC<{
                 }
             }
 
+            if (isProvEdit) {
+                const targetCustObj = findCustomerByName(customerName);
+                const cDay = targetCustObj?.closingDay || 99;
+                const getBillingMonthForDate = (dStr: string) => {
+                    if (!dStr || !/^\d{4}-\d{2}-\d{2}$/.test(dStr)) return '';
+                    const [dy, dm, dd] = dStr.split('-').map(Number);
+                    if (cDay === 99 || dd <= cDay) {
+                        return `${dy}-${String(dm).padStart(2, '0')}`;
+                    }
+                    const [ny, nm] = dm === 12 ? [dy + 1, 1] : [dy, dm + 1];
+                    return `${ny}-${String(nm).padStart(2, '0')}`;
+                };
+                const slipBillingMonth = getBillingMonthForDate(slipDate);
+                const issuedOtherMonths = new Set<string>();
+                processedItems.forEach(i => {
+                    const qty = i.deliveredQuantity ?? i.quantity;
+                    if (qty === 0) return;
+                    const iMonth = getBillingMonthForDate(i.date || slipDate);
+                    if (iMonth && iMonth !== slipBillingMonth) {
+                        const invNo = `INV-${iMonth.replace('-', '')}`;
+                        const hasIssued = slips.some(s =>
+                            s.type === 'cover' &&
+                            isSlipMatchingCustomer(s, customerName, targetCustObj) &&
+                            s.constructionName === '全現場一括集計' &&
+                            s.slipNumber === invNo
+                        );
+                        if (hasIssued) issuedOtherMonths.add(iMonth);
+                    }
+                });
+                if (issuedOtherMonths.size > 0) {
+                    const monthsLabel = Array.from(issuedOtherMonths).join(', ');
+                    const ok = window.confirm(
+                        `⚠️ 明細の納品日に、すでに請求書を発行済みの請求月（${monthsLabel}）が含まれています。\n\n` +
+                        `このまま保存すると、この明細は当月（${slipBillingMonth}）の請求書から外れ、${monthsLabel} の「請求書を再作成 (更新)」を行うまでどの請求書にも載らなくなります。\n` +
+                        `保存してよろしいですか？`
+                    );
+                    if (!ok) {
+                        setIsSaving(false);
+                        savingLockRef.current = false;
+                        return;
+                    }
+                }
+            }
+
             const total = processedItems.reduce((s, i) => {
                 const isProvEdit = editingSlipId && archivedSlips.find(sl => sl.id === editingSlipId)?.type === 'provisional';
                 const qtyToUse = isProvEdit ? (i.deliveredQuantity ?? i.quantity) : i.quantity;
@@ -1930,7 +1974,13 @@ export const SlipManager: React.FC<{
                 return s.date >= start && s.date <= end;
             }
             if (s.type === 'provisional') {
-                return (s.date >= start && s.date <= end) || s.items?.some(i => i.date && i.date >= start && i.date <= end);
+                if (s.items && s.items.length > 0) {
+                    return s.items.some(i => {
+                        const effDate = i.date || s.date;
+                        return effDate >= start && effDate <= end;
+                    });
+                }
+                return s.date >= start && s.date <= end;
             }
             return false;
         });
@@ -1941,14 +1991,16 @@ export const SlipManager: React.FC<{
 
         validSlips.forEach(s => {
             const currentSKey = formatSiteName(s.constructionName);
-            if (!siteItemsMap.has(currentSKey)) siteItemsMap.set(currentSKey, new Map());
-            const itemsMap = siteItemsMap.get(currentSKey)!;
+            if (targetSite && formatSiteName(targetSite) !== currentSKey) return;
 
             s.items.forEach(i => {
                 const qty = i.deliveredQuantity ?? i.quantity;
                 if (qty === 0) return;
                 const itemEffDate = s.type === 'return' ? s.date : (i.date || s.date);
                 if (itemEffDate && (itemEffDate < start || itemEffDate > end)) return;
+
+                if (!siteItemsMap.has(currentSKey)) siteItemsMap.set(currentSKey, new Map());
+                const itemsMap = siteItemsMap.get(currentSKey)!;
                 
                 // 伝票保存時に確定・凍結された明細の適用単価(appliedPrice)をそのまま使用する（過去伝票の金額変動を防止）
                 const price = i.appliedPrice || 0;
@@ -1984,6 +2036,8 @@ export const SlipManager: React.FC<{
                 siteTotals.set(currentSKey, (siteTotals.get(currentSKey) || 0) + (price * qty));
             });
         });
+
+        if (siteItemsMap.size === 0) return alert("対象期間内に確定済みのデータが存在しません。");
 
         const allDocs: Slip[] = [];
         const siteEntries = Array.from(siteTotals.entries());
@@ -2368,15 +2422,30 @@ export const SlipManager: React.FC<{
                 end = `${y}-${String(m).padStart(2, '0')}-${String(closingDay).padStart(2, '0')}`;
             }
 
+            const hasItems = Array.isArray(s.items) && s.items.length > 0;
+            const periodItems = s.type === 'return'
+                ? ((s.date >= start && s.date <= end) ? (s.items || []) : [])
+                : (hasItems
+                    ? s.items.filter(i => {
+                        const effDate = i.date || s.date;
+                        return effDate >= start && effDate <= end;
+                    })
+                    : []);
             const isInPeriod = s.type === 'return'
                 ? (s.date >= start && s.date <= end)
-                : ((s.date >= start && s.date <= end) || s.items?.some(i => i.date && i.date >= start && i.date <= end));
+                : (hasItems ? periodItems.length > 0 : (s.date >= start && s.date <= end));
             if (isInPeriod) {
+                const periodAmount = (s.type === 'provisional' && hasItems && periodItems.length !== s.items.length)
+                    ? periodItems.reduce((acc, i) => acc + ((i.appliedPrice || 0) * (i.deliveredQuantity ?? i.quantity)), 0)
+                    : (s.totalAmount || 0);
+                const slipWithPeriodAmt = (periodAmount !== (s.totalAmount || 0))
+                    ? ({ ...s, _periodAmount: periodAmount } as Slip)
+                    : s;
                 if (!map.has(canonicalCustomerName)) map.set(canonicalCustomerName, new Map());
                 const siteMap = map.get(canonicalCustomerName)!;
                 const currentSiteKey = s.constructionName || '一般・共通';
                 if (!siteMap.has(currentSiteKey)) siteMap.set(currentSiteKey, []);
-                siteMap.get(currentSiteKey)!.push(s);
+                siteMap.get(currentSiteKey)!.push(slipWithPeriodAmt);
             }
         });
 
@@ -3043,7 +3112,7 @@ export const SlipManager: React.FC<{
                                                         <span className="text-[10px] font-black text-emerald-500/60 uppercase tracking-tighter">TOTAL:</span>
                                                         <span className="text-base md:text-lg font-mono font-black text-emerald-400">
                                                             ¥{Math.round((Array.from(sMap.values()).flat() as Slip[]).reduce((acc, s) => {
-                                                                const total = s.totalAmount || 0;
+                                                                const total = (s as any)._periodAmount ?? s.totalAmount ?? 0;
                                                                 return acc + (total * 1.1);
                                                             }, 0)).toLocaleString()}
                                                         </span>
@@ -3179,7 +3248,7 @@ export const SlipManager: React.FC<{
                                                                         </div>
                                                                         <div className="sm:hidden border-t border-slate-100 my-1"></div>
                                                                         <div className="font-mono font-black text-slate-900 sm:w-32 sm:text-right">
-                                                                            ¥{(sl.totalAmount || 0).toLocaleString()}
+                                                                            ¥{(((sl as any)._periodAmount ?? sl.totalAmount) || 0).toLocaleString()}
                                                                         </div>
                                                                     </div>
                                                                     <div className="flex items-center justify-end gap-3 shrink-0">
