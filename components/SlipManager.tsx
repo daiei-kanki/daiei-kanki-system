@@ -2121,13 +2121,14 @@ export const SlipManager: React.FC<{
             } as Slip);
         }
 
-        // 現場名から一意で読みやすい伝票番号用コードを生成（先頭4文字の重複を防止）
+        // 現場名から一意で読みやすい伝票番号用コードを生成（先頭4文字の重複および空白有無のみの別現場の番号衝突を防止）
         const buildSiteSlipCode = (name: string) => {
-            const clean = name.replace(/\s+/g, '');
+            const trimmed = name.trim() || '一般・共通';
+            const clean = trimmed.replace(/\u0020+/g, '_').replace(/\u3000+/g, '＿').replace(/\s+/g, '_');
             if (clean.length <= 16) return clean;
             let h = 2166136261;
-            for (let idx = 0; idx < clean.length; idx++) {
-                h ^= clean.charCodeAt(idx);
+            for (let idx = 0; idx < trimmed.length; idx++) {
+                h ^= trimmed.charCodeAt(idx);
                 h = Math.imul(h, 16777619);
             }
             const hashStr = (h >>> 0).toString(36).toUpperCase().slice(0, 4);
@@ -2250,7 +2251,8 @@ export const SlipManager: React.FC<{
                 allDocs[0] = { ...coverDoc, id: coverDocId, snapshotPages, snapshotSavedAt };
             } else {
                 const siteCoverDoc = allDocs[0];
-                const siteCoverDocId = `cover_site_${safeCustKey}_${siteCoverDoc.slipNumber || 'DET'}`;
+                const safeSiteKey = encodeURIComponent(formatSiteName(siteCoverDoc.constructionName)).replace(/[%\/.#$[\]]/g, '_');
+                const siteCoverDocId = `cover_site_${safeCustKey}_${targetMonth.replace('-', '')}_${safeSiteKey}`;
                 const fullSiteCoverData = cleanForFirestore({
                     ...siteCoverDoc,
                     ...(matchedCustomer?.id ? { customerId: matchedCustomer.id } : {}),
