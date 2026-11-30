@@ -328,40 +328,53 @@ const App: React.FC = () => {
                 'カテゴリー': item.category,
                 '品名': item.name,
                 'メーカー': item.manufacturer || '',
-                '型式・仕様': item.model,
-                '寸法・サイズ': item.dimensions,
+                '型式・仕様': item.model || '',
+                '寸法・サイズ': item.dimensions || '',
                 '規格・サイズ': item.size || '',
-                '定価': item.listPrice,
-                '標準売価': item.sellingPrice,
-                '仕入原価': item.costPrice,
+                '定価': item.listPrice ?? 0,
+                '標準売価': item.sellingPrice ?? 0,
+                '仕入原価': item.costPrice ?? 0,
                 '数量': item.quantity ?? 0,
-                '単位': item.unit,
+                '単位': item.unit || '個',
                 '保管場所': item.location || '',
                 '備考': item.notes || '',
                 '最終更新日時': item.updatedAt ? new Date(item.updatedAt).toLocaleString() : ''
             }));
 
             const worksheet = XLSX.utils.json_to_sheet(exportData);
+            const fileName = `MaterialMaster_${new Date().toISOString().slice(0, 10)}.${format}`;
+            if (format === 'csv') {
+                const csvStr = '\uFEFF' + XLSX.utils.sheet_to_csv(worksheet);
+                const blob = new Blob([csvStr], { type: 'text/csv;charset=utf-8;' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = fileName;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+                return;
+            }
             const workbook = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(workbook, worksheet, "MaterialMaster");
-            
-            const fileName = `MaterialMaster_${new Date().toISOString().slice(0, 10)}.${format}`;
             XLSX.writeFile(workbook, fileName);
         } catch (err) {
             alert(`${format.toUpperCase()}の書き出しに失敗しました。`);
         }
     };
 
-    const parseExcelNumericCell = (raw: any): { value: number | undefined; invalid: boolean; rawStr: string } => {
-        if (raw === undefined || raw === null) return { value: undefined, invalid: false, rawStr: '' };
+    const parseExcelNumericCell = (raw: any, colExists: boolean): { value: number | undefined; invalid: boolean; rawStr: string } => {
+        if (!colExists) return { value: undefined, invalid: false, rawStr: '' };
+        if (raw === undefined || raw === null) return { value: undefined, invalid: true, rawStr: '(空欄)' };
         if (typeof raw === 'number') {
-            return Number.isFinite(raw)
+            return (Number.isFinite(raw) && raw >= 0)
                 ? { value: raw, invalid: false, rawStr: String(raw) }
                 : { value: 0, invalid: true, rawStr: String(raw) };
         }
         const rawStr = String(raw).trim();
-        if (rawStr === '' || rawStr === '-' || rawStr === 'ー' || rawStr === '―') {
-            return { value: undefined, invalid: false, rawStr };
+        if (rawStr === '' || rawStr === '-' || rawStr === 'ー' || rawStr === '―' || rawStr === '－' || rawStr.startsWith('#')) {
+            return { value: undefined, invalid: true, rawStr: rawStr || '(空欄)' };
         }
         // 全角数字・ピリオド・マイナスを半角へ揃え、通貨記号(¥, ￥, 円)やカンマ・空白を除去
         const cleaned = rawStr
@@ -369,9 +382,9 @@ const App: React.FC = () => {
             .replace(/[．]/g, '.')
             .replace(/[－−]/g, '-')
             .replace(/[¥￥円,，\s\u3000]/g, '');
-        if (/^-?\d+(\.\d+)?$/.test(cleaned)) {
+        if (/^\d+(\.\d+)?$/.test(cleaned)) {
             const num = Number(cleaned);
-            if (Number.isFinite(num)) {
+            if (Number.isFinite(num) && num >= 0) {
                 return { value: num, invalid: false, rawStr };
             }
         }
@@ -382,24 +395,73 @@ const App: React.FC = () => {
         const file = e.target.files?.[0];
         if (!file) return;
         try {
-            const data = await file.arrayBuffer();
-            const workbook = XLSX.read(data);
+            const isCsv = file.name.toLowerCase().endsWith('.csv');
+            let workbook: XLSX.WorkBook;
+            if (isCsv) {
+                // BOM無しUTF-8のCSVも文字化けせず読み込み、かつ raw: true により「3/8」「1/4」「6124-10」「0080614」「16E030」等が日付シリアル値や数値に化けるのを完全に防ぐ
+                const text = (await file.text()).replace(/^\uFEFF/, '');
+                workbook = XLSX.read(text, { type: 'string', raw: true });
+            } else {
+                const data = await file.arrayBuffer();
+                workbook = XLSX.read(data, { cellDates: false });
+            }
             const sheet = workbook.Sheets[workbook.SheetNames[0]];
-            const rows: any[] = XLSX.utils.sheet_to_json(sheet);
+            if (!sheet) { alert('データが見つかりませんでした。'); return; }
 
-            if (rows.length === 0) { alert('データが見つかりませんでした。'); return; }
+            // Excelの数式エラーセル(#N/A, #VALUE! 等: t==='e')や日付書式セル(1/2 等: wに'/'を含む数値)が sheet_to_json で欠落・シリアル値化するのを防ぐ
+            Object.keys(sheet).forEach(cellKey => {
+                if (cellKey.startsWith('!')) return;
+                const cell = sheet[cellKey];
+                if (!cell) return;
+                if (cell.t === 'e') {
+                    sheet[cellKey] = { t: 's', v: cell.w || '#ERROR!', w: cell.w || '#ERROR!' };
+                } else if (!isCsv && cell.t === 'n' && typeof cell.w === 'string' && /^\d{1,4}[/-]\d{1,2}([/-]\d{1,4})?$/.test(cell.w.trim())) {
+                    sheet[cellKey] = { t: 's', v: cell.w.trim(), w: cell.w.trim() };
+                }
+            });
+
+            // 実際のExcel行番号(__rowNum__)を保持し、空欄セルも defval: '' として受け取る
+            const rawMatrix: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: true });
+            if (rawMatrix.length < 2) { alert('データが見つかりませんでした。'); return; }
+
+            const headerRow = (rawMatrix[0] || []).map((h: any) => String(h ?? '').trim());
+            const headerSet = new Set(headerRow.filter(Boolean));
+            const findColIdx = (candidates: string[]) => headerRow.findIndex(h => candidates.includes(h));
+
+            const idxId   = findColIdx(['資材ID', 'id', 'ID']);
+            const idxCat  = findColIdx(['カテゴリー', '分類', '資材分類', 'category']);
+            const idxName = findColIdx(['品名', '品名 (名称)', '名称', 'name']);
+            const idxMfg  = findColIdx(['メーカー', 'メーカー (製造元)', '製造元', 'manufacturer']);
+            const idxMod  = findColIdx(['型式・仕様', '型式', '仕様', 'model']);
+            const idxDim  = findColIdx(['寸法・サイズ', '寸法', '寸法 (Table用)', 'dimensions']);
+            const idxSize = findColIdx(['規格・サイズ', '規格 / サイズ', '規格', 'サイズ', 'size']);
+            const idxList = findColIdx(['定価', 'listPrice']);
+            const idxSell = findColIdx(['標準売価', '標準売値', '売価', '売値', 'sellingPrice']);
+            const idxCost = findColIdx(['仕入原価', '仕入値', '原価', 'costPrice']);
+            const idxQty  = findColIdx(['数量', '在庫数', '在庫', 'quantity']);
+            const idxUnit = findColIdx(['単位', 'unit']);
+            const idxLoc  = findColIdx(['保管場所', '棚番号', 'location']);
+            const idxNote = findColIdx(['備考', '備考事項', 'notes']);
+
+            if (idxName === -1 || headerSet.size === 0) {
+                alert('取り込み可能な有効データがありませんでした。');
+                return;
+            }
 
             const invalidRows: string[] = [];
             const mapped: Partial<MaterialItem>[] = [];
 
-            rows.forEach((row, idx) => {
-                const name = String(row['品名'] ?? row['name'] ?? '').trim();
-                if (!name) return; // 品名がない行は除外
+            for (let rIdx = 1; rIdx < rawMatrix.length; rIdx++) {
+                const rowArr = rawMatrix[rIdx];
+                if (!Array.isArray(rowArr) || rowArr.every(c => String(c ?? '').trim() === '')) continue;
+                const excelRowNumber = rIdx + 1;
+                const name = String(rowArr[idxName] ?? '').trim();
+                if (!name) continue;
 
-                const listRes = parseExcelNumericCell(row['定価'] ?? row['listPrice']);
-                const sellRes = parseExcelNumericCell(row['標準売価'] ?? row['sellingPrice']);
-                const costRes = parseExcelNumericCell(row['仕入原価'] ?? row['costPrice']);
-                const qtyRes  = parseExcelNumericCell(row['数量'] ?? row['quantity']);
+                const listRes = parseExcelNumericCell(idxList !== -1 ? rowArr[idxList] : undefined, idxList !== -1);
+                const sellRes = parseExcelNumericCell(idxSell !== -1 ? rowArr[idxSell] : undefined, idxSell !== -1);
+                const costRes = parseExcelNumericCell(idxCost !== -1 ? rowArr[idxCost] : undefined, idxCost !== -1);
+                const qtyRes  = parseExcelNumericCell(idxQty  !== -1 ? rowArr[idxQty]  : undefined, idxQty  !== -1);
 
                 const badFields: string[] = [];
                 if (listRes.invalid) badFields.push(`定価="${listRes.rawStr}"`);
@@ -408,28 +470,29 @@ const App: React.FC = () => {
                 if (qtyRes.invalid)  badFields.push(`数量="${qtyRes.rawStr}"`);
 
                 if (badFields.length > 0) {
-                    invalidRows.push(`${idx + 2}行目 ${name}: ${badFields.join(', ')}`);
-                    return;
+                    invalidRows.push(`${excelRowNumber}行目 ${name}: ${badFields.join(', ')}`);
+                    continue;
                 }
 
-                const rawId = String(row['資材ID'] ?? row['id'] ?? '').trim();
-                mapped.push({
+                const rawId = idxId !== -1 ? String(rowArr[idxId] ?? '').trim() : '';
+                const itemPayload: Partial<MaterialItem> = {
                     ...(rawId ? { id: rawId } : {}),
-                    category:     String(row['カテゴリー'] ?? row['category'] ?? '消耗品・雑材').trim() || '消耗品・雑材',
                     name,
-                    model:        String(row['型式・仕様'] ?? row['model'] ?? '').trim(),
-                    dimensions:   String(row['寸法・サイズ'] ?? row['dimensions'] ?? '').trim(),
-                    size:         String(row['規格・サイズ'] ?? row['size'] ?? '').trim() || undefined,
-                    listPrice:    listRes.value ?? 0,
-                    sellingPrice: sellRes.value ?? 0,
-                    costPrice:    costRes.value ?? 0,
-                    unit:         String(row['単位'] ?? row['unit'] ?? '個').trim() || '個',
-                    notes:        String(row['備考'] ?? row['notes'] ?? '').trim(),
-                    ...(qtyRes.value !== undefined ? { quantity: qtyRes.value } : {}),
-                    location:     String(row['保管場所'] ?? row['location'] ?? '').trim(),
-                    manufacturer: String(row['メーカー'] ?? row['manufacturer'] ?? '').trim(),
-                });
-            });
+                    ...(idxCat  !== -1 ? { category: String(rowArr[idxCat] ?? '').trim() || '消耗品・雑材' } : {}),
+                    ...(idxMod  !== -1 ? { model: String(rowArr[idxMod] ?? '').trim() } : {}),
+                    ...(idxDim  !== -1 ? { dimensions: String(rowArr[idxDim] ?? '').trim() } : {}),
+                    ...(idxSize !== -1 ? { size: String(rowArr[idxSize] ?? '').trim() || undefined } : {}),
+                    ...(idxList !== -1 && listRes.value !== undefined ? { listPrice: listRes.value } : {}),
+                    ...(idxSell !== -1 && sellRes.value !== undefined ? { sellingPrice: sellRes.value } : {}),
+                    ...(idxCost !== -1 && costRes.value !== undefined ? { costPrice: costRes.value } : {}),
+                    ...(idxQty  !== -1 && qtyRes.value  !== undefined ? { quantity: qtyRes.value } : {}),
+                    ...(idxUnit !== -1 ? { unit: String(rowArr[idxUnit] ?? '').trim() || '個' } : {}),
+                    ...(idxNote !== -1 ? { notes: String(rowArr[idxNote] ?? '').trim() } : {}),
+                    ...(idxLoc  !== -1 ? { location: String(rowArr[idxLoc] ?? '').trim() } : {}),
+                    ...(idxMfg  !== -1 ? { manufacturer: String(rowArr[idxMfg] ?? '').trim() } : {}),
+                };
+                mapped.push(itemPayload);
+            }
 
             if (invalidRows.length > 0) {
                 const previewInvalid = invalidRows.slice(0, 10).join('\n') + (invalidRows.length > 10 ? `\n…他 ${invalidRows.length - 10} 件` : '');
