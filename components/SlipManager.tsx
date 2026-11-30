@@ -721,7 +721,8 @@ const CartItemRow = React.memo(({
     onDelete,
     isProvEdit,
     onPreviewSourceSlips,
-    liveAvailableQuantity
+    liveAvailableQuantity,
+    liveSourceSlipNos
 }: {
     item: SlipItem,
     index: number,
@@ -731,7 +732,8 @@ const CartItemRow = React.memo(({
     onDelete: (index: number) => void,
     isProvEdit?: boolean,
     onPreviewSourceSlips?: (slipNos: string[]) => void,
-    liveAvailableQuantity?: number
+    liveAvailableQuantity?: number,
+    liveSourceSlipNos?: string[]
 }) => {
     const isReturn = activeMode === 'return';
     const [isNoteOpen, setIsNoteOpen] = useState(!!item.slipItemNote);
@@ -746,7 +748,7 @@ const CartItemRow = React.memo(({
     const historyInfo = (item as any).historyMonth ? {
         month: (item as any).historyMonth,
         available: liveAvailableQuantity !== undefined ? liveAvailableQuantity : (item as any).availableQuantity,
-        sourceSlipNos: ((item as any).sourceSlipNos as string[] | undefined) || (item.sourceSlipNo ? [item.sourceSlipNo] : [])
+        sourceSlipNos: ((item as any).sourceSlipNos as string[] | undefined) || liveSourceSlipNos || []
     } : null;
 
     const isExceeding = isReturn && historyInfo && Math.abs(item.quantity) > historyInfo.available;
@@ -3063,6 +3065,7 @@ export const SlipManager: React.FC<{
                                                             >
                                                                 {cart.map((item, idx) => {
                                                                     let liveAvail: number | undefined = undefined;
+                                                                    let liveSourceNos: string[] | undefined = undefined;
                                                                     if (activeMode === 'return' && ((item as any).historyMonth || (item as any).historyKey)) {
                                                                         const rawHistKey = typeof (item as any).historyKey === 'string' ? (item as any).historyKey.replace(/__\d+$/, '') : '';
                                                                         const itemPrice = item.appliedPrice ?? 0;
@@ -3073,6 +3076,7 @@ export const SlipManager: React.FC<{
                                                                             h.name === item.name && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || '')
                                                                         );
                                                                         liveAvail = matched ? matched.availableQuantity : 0;
+                                                                        liveSourceNos = matched?.sourceSlipNos;
                                                                     }
                                                                     return (
                                                                         <CartItemRow
@@ -3086,6 +3090,7 @@ export const SlipManager: React.FC<{
                                                                             isProvEdit={editingSlipId ? archivedSlips.find(s => s.id === editingSlipId)?.type === 'provisional' : false}
                                                                             onPreviewSourceSlips={handlePreviewSourceSlips}
                                                                             liveAvailableQuantity={liveAvail}
+                                                                            liveSourceSlipNos={liveSourceNos}
                                                                         />
                                                                     );
                                                                 })}
