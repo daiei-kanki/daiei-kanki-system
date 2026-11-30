@@ -199,8 +199,28 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
         if (isNaN(rate)) return alert("有効な数値を入力してください");
 
         if (activeCustomer) {
-            if (calcType === 'fixed' && rate <= 0) {
+            const targetMethod = calcType === 'fixed' ? 'fixed_price' : (calcType === 'cost_markup' || calcType === 'cost_rate' ? 'markup_on_cost' : 'percent_of_list');
+            if (targetMethod === 'fixed_price' && rate <= 0) {
                 return alert('エラー: 単価ルール（固定単価）に0円以下の金額は保存できません。');
+            }
+            if (targetMethod === 'percent_of_list' && rate <= 0) {
+                return alert('エラー: 単価ルール（定価の掛け率）に0%以下の値は保存できません。');
+            }
+            if (targetMethod === 'markup_on_cost' && rate <= -100) {
+                return alert('エラー: 単価ルールが0円以下になる掛け率は保存できません。');
+            }
+            const targetItems = items.filter(i => selectedIds.has(i.id));
+            const producesZeroOrNeg = targetItems.some(item => {
+                if (targetMethod === 'percent_of_list' && item.listPrice > 0) {
+                    return Math.round(item.listPrice * (rate / 100)) <= 0;
+                }
+                if (targetMethod === 'markup_on_cost' && item.costPrice > 0) {
+                    return Math.round(item.costPrice * (1 + (rate / 100))) <= 0;
+                }
+                return false;
+            });
+            if (producesZeroOrNeg) {
+                return alert('エラー: 適用単価が0円以下になる単価ルールは保存できません。');
             }
             if (!window.confirm(`【確認】選択した${selectedIds.size}件を、${activeCustomer}の個別単価ルールとして保存しますか？`)) return;
             setIsProcessing(true);
