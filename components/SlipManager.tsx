@@ -947,7 +947,7 @@ const CartItemRow = React.memo(({
                             <input
                                 type="number"
                                 value={item.appliedPrice || 0}
-                                onChange={e => onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, appliedPrice: parseInt(e.target.value) || 0 } : pi))}
+                                onChange={e => onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, appliedPrice: parseInt(e.target.value) || 0, _priceLocked: true } as any : pi))}
                                 onWheel={e => (e.target as HTMLElement).blur()}
                                 className="w-full py-2 border rounded-xl text-center font-black bg-slate-50 outline-none text-emerald-600 focus:ring-2 focus:ring-emerald-500 no-spin-buttons"
                             />
@@ -995,13 +995,14 @@ export const SlipManager: React.FC<{
     onUpdateCart: React.Dispatch<React.SetStateAction<SlipItem[]>>;
     onClearCart: () => void;
     defaultCustomer: string | null;
+    defaultSite?: string | null;
     customers: Customer[];
     pricingRules: PricingRule[];
     masterItems: MaterialItem[];
     settings: AppSettings | null;
     onTabChange?: (tab: 'create' | 'pending' | 'reslip' | 'history') => void;
     onEditModeChange?: (isEditing: boolean) => void;
-}> = ({ mode, initialTab = 'create', onClose, cart, onUpdateCart, onClearCart, defaultCustomer, customers, pricingRules, masterItems, settings, onTabChange, onEditModeChange }) => {
+}> = ({ mode, initialTab = 'create', onClose, cart, onUpdateCart, onClearCart, defaultCustomer, defaultSite, customers, pricingRules, masterItems, settings, onTabChange, onEditModeChange }) => {
     const [activeTab, setActiveTab] = useState<'create' | 'pending' | 'reslip' | 'history'>(initialTab);
     const [activeMode, setActiveMode] = useState<'sales' | 'return'>(mode);
 
@@ -1099,7 +1100,7 @@ export const SlipManager: React.FC<{
     }, []);
 
     const [customerName, setCustomerName] = useState<string>(defaultCustomer || '');
-    const [siteName, setSiteName] = useState('');
+    const [siteName, setSiteName] = useState(defaultSite || '');
     const [orderingPerson, setOrderingPerson] = useState('');
     const [customerOrderNumber, setCustomerOrderNumber] = useState('');
     const [receivingPerson, setReceivingPerson] = useState('');
@@ -1205,25 +1206,7 @@ export const SlipManager: React.FC<{
             return;
         }
         
-        const nextCart = cart.map(item => {
-            // 返品アイテム（履歴から追加されたもの等）の場合は単価を自動で再計算しない
-            if (activeMode === 'return' || (item as any).historyMonth || item.id.includes('__')) return item;
-
-            const realId = item.id.includes('__') ? item.id.split('__')[0] : item.id;
-            const master = masterItems.find(mi => mi.id === realId);
-            if (!master) return item;
-            
-            const newPrice = getAppliedPrice(master, customerName, siteName, pricingRules);
-            if (newPrice !== item.appliedPrice) {
-                return { ...item, appliedPrice: newPrice };
-            }
-            return item;
-        });
-
-        const isChanged = nextCart.some((it, idx) => it.appliedPrice !== cart[idx].appliedPrice);
-        if (isChanged) {
-            onUpdateCart(nextCart);
-        }
+        // No.116: 見積から移した行・資材表から足した行・手で打った単価が顧客名や現場名の入力で黙って書き換わらないよう自動上書きは行わない
     }, [customerName, siteName, pricingRules, masterItems, onUpdateCart, activeMode]);
 
     const { pendingOutbounds, archivedSlips, reslips } = useMemo(() => {
@@ -1521,6 +1504,33 @@ export const SlipManager: React.FC<{
         setSelectedSuggestions(new Map());
     };
 
+    const handleRecalculateCartPrices = useCallback(() => {
+        if (cart.length === 0 || activeMode === 'return') return;
+        const changes: { index: number; name: string; oldPrice: number; newPrice: number }[] = [];
+        const nextCart = cart.map((item, idx) => {
+            const realId = (item as any).originalMaterialId || (item.id.includes('__') ? item.id.split('__')[0] : item.id);
+            const master = masterItems.find(mi => mi.id === realId);
+            if (!master) return item;
+            const newPrice = getAppliedPrice(master, customerName, siteName, pricingRules);
+            const oldPrice = item.appliedPrice ?? 0;
+            if (newPrice !== oldPrice) {
+                changes.push({ index: idx + 1, name: item.name, oldPrice, newPrice });
+                return { ...item, appliedPrice: newPrice };
+            }
+            return item;
+        });
+        if (changes.length === 0) {
+            alert('現在の顧客・現場の単価ルールで変更される明細はありません。');
+            return;
+        }
+        const previewLines = changes.slice(0, 15).map(c =>
+            `#${c.index} ${c.name}: ¥${c.oldPrice.toLocaleString()} → ¥${c.newPrice.toLocaleString()}`
+        ).join('\n') + (changes.length > 15 ? `\n…他 ${changes.length - 15} 件` : '');
+        if (window.confirm(`現在の顧客（${customerName || '未選択'}）・現場（${siteName || '共通'}）の単価で以下の ${changes.length} 件の単価を付け直しますか？\n\n${previewLines}`)) {
+            onUpdateCart(nextCart);
+        }
+    }, [cart, activeMode, masterItems, customerName, siteName, pricingRules, onUpdateCart]);
+
     const handleManualAdd = useCallback(() => {
         const newItem: SlipItem = {
             id: generateId(),
@@ -1647,7 +1657,7 @@ export const SlipManager: React.FC<{
                     ? ((i.orderDate && prevOrderDate && i.orderDate !== prevOrderDate) ? i.orderDate : orderDate)
                     : orderDate;
 
-                const { _isNewRow, _deliveredManual, ...cleanItem } = i as any;
+                const { _isNewRow, _deliveredManual, _priceLocked, ...cleanItem } = i as any;
                 return { ...cleanItem, id: realId, quantity: qty, deliveredQuantity: finalDeliveredQty, date: finalItemDate, orderDate: finalOrderDate };
             });
 
@@ -2922,7 +2932,12 @@ export const SlipManager: React.FC<{
                                         <div className="bg-white rounded-3xl p-6 shadow-sm border border-slate-100 grow flex flex-col min-h-0">
                                             <div className="flex justify-between items-center mb-6">
                                                 <h3 className="text-sm font-black flex items-center gap-2"><ShoppingCart size={18} className="text-blue-600" /> 出庫資材リスト ({cart.length})</h3>
-                                                <div className="flex gap-2">
+                                                <div className="flex flex-wrap gap-2">
+                                                    {activeMode === 'sales' && cart.length > 0 && (
+                                                        <button onClick={handleRecalculateCartPrices} type="button" className="flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-[10px] font-black hover:bg-blue-100 transition-all">
+                                                            <RotateCcw size={13} /> 単価を再計算
+                                                        </button>
+                                                    )}
                                                     <button onClick={handleManualAdd} className="flex items-center gap-2 px-4 py-2 bg-slate-900 text-white rounded-xl text-[10px] font-black hover:bg-slate-800 transition-all shadow-md active:scale-95">
                                                         <Plus size={14} /> 自由入力行を追加
                                                     </button>

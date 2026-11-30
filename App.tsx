@@ -834,7 +834,8 @@ const App: React.FC = () => {
                                 onCustomerChange={(name) => { setActiveCustomer(name); setActiveSite(null); }} onSiteChange={setActiveSite}
                                 onEdit={item => { setEditingItem(item); setIsFormOpen(true); }} onDelete={id => window.confirm('削除しますか？') && storage.deleteMaterial(id)}
                                 onAddToSlip={(item, price) => {
-                                    setCart(p => [...p, { ...item, quantity: 0, appliedPrice: price }]);
+                                    const rowUid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+                                    setCart(p => [...p, { ...item, originalMaterialId: item.id, id: `${item.id}__${rowUid}`, quantity: 0, deliveredQuantity: 0, appliedPrice: price, _isNewRow: true } as any]);
                                     setIsMasterViewOpen(false); setSlipManagerInitialTab('create'); setSlipManagerOpen(true);
                                 }}
                                 sortConfig={sortConfig} onSort={(f) => setSortConfig(p => ({ field: f, direction: p.field === f && p.direction === 'asc' ? 'desc' : 'asc' }))}
@@ -944,6 +945,7 @@ const App: React.FC = () => {
                     onClose={() => setSlipManagerOpen(false)}
                     cart={cart} onUpdateCart={setCart} onClearCart={() => setCart([])}
                     defaultCustomer={activeCustomer}
+                    defaultSite={activeSite}
                     customers={customers}
                     pricingRules={pricingRules}
                     masterItems={items}
@@ -958,10 +960,22 @@ const App: React.FC = () => {
                     settings={settings}
                     customers={customers}
                     onClose={() => setIsEstimateManagerOpen(false)}
-                    onConvertToSlip={(items, cust, site) => {
-                        setCart(items);
+                    onConvertToSlip={(estItems, cust, site) => {
+                        const converted = estItems.map((it, idx) => {
+                            const baseId = (it as any).originalMaterialId || (it.id ? String(it.id).split('__')[0] : `est-${idx}`);
+                            const rowUid = `${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+                            return {
+                                ...it,
+                                originalMaterialId: baseId,
+                                id: `${baseId}__${rowUid}`,
+                                deliveredQuantity: 0,
+                                _isNewRow: true,
+                                _priceLocked: true
+                            } as any;
+                        });
+                        setCart(converted);
                         setActiveCustomer(cust);
-                        if (site) setActiveSite(site);
+                        setActiveSite(site || null);
                         setSlipManagerInitialTab('create');
                         setSlipManagerOpen(true);
                     }}
