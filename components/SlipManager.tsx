@@ -1433,33 +1433,24 @@ export const SlipManager: React.FC<{
         return i.suggestionKey || i.historyKey || i.id;
     };
 
-    const { itemSuggestions, totalMatchingCount } = useMemo(() => {
-        let baseItems: any[] = [];
+    const allMatchingSuggestions = useMemo(() => {
         if (activeMode === 'return') {
-            baseItems = siteHistoryItems;
-            if (!itemSearchQuery.trim()) {
-                const decorated = baseItems.slice(0, suggestionLimit).map((it, idx) => ({
-                    ...it,
-                    suggestionKey: it.historyKey || `sug__${it.id}__${idx}`
-                }));
-                return { itemSuggestions: decorated, totalMatchingCount: baseItems.length };
-            }
-            const allMatches = filterAndSortItems(baseItems, itemSearchQuery);
-            const decorated = allMatches.slice(0, suggestionLimit).map((it, idx) => ({
-                ...it,
-                suggestionKey: it.historyKey || `sug__${it.id}__${idx}`
-            }));
-            return { itemSuggestions: decorated, totalMatchingCount: allMatches.length };
+            const baseItems = siteHistoryItems;
+            if (!itemSearchQuery.trim()) return baseItems;
+            return filterAndSortItems(baseItems, itemSearchQuery);
         }
+        if (!itemSearchQuery.trim()) return [];
+        return filterAndSortItems(masterItems, itemSearchQuery);
+    }, [itemSearchQuery, masterItems, activeMode, siteHistoryItems]);
 
-        if (!itemSearchQuery.trim()) return { itemSuggestions: [], totalMatchingCount: 0 };
-        const allMatches = filterAndSortItems(masterItems, itemSearchQuery);
-        const decorated = allMatches.slice(0, suggestionLimit).map((it, idx) => ({
+    const { itemSuggestions, totalMatchingCount } = useMemo(() => {
+        const sliced = allMatchingSuggestions.slice(0, suggestionLimit).map((it) => ({
             ...it,
-            suggestionKey: `sug__${it.id}__${idx}`
+            // No.16: 並び位置(idx)をキーに含めないことで、検索語変更や「さらに100件表示」後も同一資材のチェック状態がズレず二重追加を防ぎ、かつボタン押下時の再ソートをゼロにする
+            suggestionKey: activeMode === 'return' ? (it.historyKey || `sug__${it.id}`) : `sug__${it.id}`
         }));
-        return { itemSuggestions: decorated, totalMatchingCount: allMatches.length };
-    }, [itemSearchQuery, suggestionLimit, masterItems, activeMode, siteHistoryItems]);
+        return { itemSuggestions: sliced, totalMatchingCount: allMatchingSuggestions.length };
+    }, [allMatchingSuggestions, suggestionLimit, activeMode]);
 
     const handleAddFromMaster = (item: any) => {
         const price = activeMode === 'return'
