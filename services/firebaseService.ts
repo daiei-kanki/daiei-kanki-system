@@ -12,6 +12,7 @@ import {
     where,
     getDocs,
     writeBatch,
+    runTransaction,
     increment,
     getCountFromServer,
     Unsubscribe,
@@ -439,6 +440,64 @@ export const updateSlip = async (id: string, data: Partial<Slip>) => {
     await updateDoc(docRef, { ...sanitizedData, updatedAt: Date.now() });
 };
 export const deleteSlip = (id: string) => deleteDoc(doc(db, COLLECTIONS.SLIPS, id));
+
+/**
+ * 出庫実数確定を1つのトランザクションで原子的に実行する（No.77）
+ * - 元の出庫伝票が削除済み(NOT_FOUND)または既に確定済み(isClosed===true)の場合は競合エラーを送出して二重発行を防ぐ
+ * - 仮納品書の作成/更新・元出庫伝票のクローズ・欠品伝票の作成/更新を1回のトランザクションで一括コミットし、途中失敗やタブ閉鎖による不整合を防ぐ
+ */
+export const confirmDeliveryAtomic = async (params: {
+    outboundId: string;
+    provSlip: Omit<Slip, 'id'>;
+    existingProvId?: string;
+    reslip?: Omit<Slip, 'id'> | null;
+    existingReslipId?: string;
+}): Promise<{ provId: string; reslipId?: string }> => {
+    const { outboundId, provSlip, existingProvId, reslip, existingReslipId } = params;
+    const outboundRef = doc(db, COLLECTIONS.SLIPS, outboundId);
+    const provDocId = existingProvId || `prov_${outboundId}`;
+    const provRef = doc(db, COLLECTIONS.SLIPS, provDocId);
+    const reslipDocId = reslip ? (existingReslipId || `reslip_${outboundId}`) : undefined;
+    const reslipRef = reslipDocId ? doc(db, COLLECTIONS.SLIPS, reslipDocId) : undefined;
+
+    await runTransaction(db, async (transaction) => {
+        const outboundSnap = await transaction.get(outboundRef);
+        if (!outboundSnap.exists()) {
+            throw new Error('OUTBOUND_NOT_FOUND');
+        }
+        const outboundData = outboundSnap.data() as Slip;
+        if (outboundData.isClosed) {
+            throw new Error('ALREADY_CONFIRMED');
+        }
+
+        const now = Date.now();
+        const cleanProv = sanitizeData(provSlip);
+        transaction.set(provRef, { ...cleanProv, updatedAt: now });
+        transaction.update(outboundRef, { isClosed: true, isHandled: true, updatedAt: now });
+
+        if (reslip && reslipRef) {
+            const cleanReslip = sanitizeData(reslip);
+            transaction.set(reslipRef, { ...cleanReslip, updatedAt: now + 50 });
+        }
+    });
+
+    return { provId: provDocId, reslipId: reslipDocId };
+};
+
+/**
+ * 新規伝票の追加と（欠品再作成時の）元欠品伝票の削除を1つのバッチで原子的に実行する（No.77）
+ */
+export const addSlipAtomic = async (s: Omit<Slip, 'id'>, reslipIdToDelete?: string | null): Promise<string> => {
+    const data = sanitizeData(s);
+    const newDocRef = doc(collection(db, COLLECTIONS.SLIPS));
+    const batch = writeBatch(db);
+    batch.set(newDocRef, { ...data, updatedAt: Date.now() });
+    if (reslipIdToDelete) {
+        batch.delete(doc(db, COLLECTIONS.SLIPS, reslipIdToDelete));
+    }
+    await batch.commit();
+    return newDocRef.id;
+};
 
 const removeUndefined = (obj: any): any => {
     if (Array.isArray(obj)) {

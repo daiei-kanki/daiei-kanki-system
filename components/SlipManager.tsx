@@ -1951,24 +1951,26 @@ export const SlipManager: React.FC<{
                     // 欠品伝票から再作成した場合はフラグを付与（出庫待ちタブで「再」マーク表示に使用）
                     ...(reslipToDeleteId ? { isFromReslip: true } : {})
                 };
-                const newId = await storage.addSlip(cleanForFirestore(newSlip));
-                // 欠品伝票から再作成した場合は元の欠品伝票を削除
-                if (reslipToDeleteId) {
-                    await storage.deleteSlip(reslipToDeleteId);
-                    setReslipToDeleteId(null);
+                try {
+                    const newId = await storage.addSlipAtomic(cleanForFirestore(newSlip), reslipToDeleteId);
+                    if (reslipToDeleteId) {
+                        setReslipToDeleteId(null);
+                    }
+                    setForceDisplayPrice(false);
+                    setPrintingSlips(splitSlipIntoPages({ ...newSlip, id: newId } as Slip));
+                    onClearCart();
+                    setSiteName('');
+                    setOrderingPerson('');
+                    setCustomerOrderNumber('');
+                    setNote('');
+                    setTime('none');
+                    setDest('none');
+                    setSlipDate(getTodayJSTString());
+                    setOrderDate(getTodayJSTString());
+                    handleTabChange(activeMode === 'return' ? 'history' : 'pending');
+                } catch (e: any) {
+                    alert(`伝票の保存に失敗しました: ${e?.message || '不明なエラー'}`);
                 }
-                setForceDisplayPrice(false);
-                setPrintingSlips(splitSlipIntoPages({ ...newSlip, id: newId } as Slip));
-                onClearCart();
-                setSiteName('');
-                setOrderingPerson('');
-                setCustomerOrderNumber('');
-                setNote('');
-                setTime('none');
-                setDest('none');
-                setSlipDate(getTodayJSTString());
-                setOrderDate(getTodayJSTString());
-                handleTabChange(activeMode === 'return' ? 'history' : 'pending');
             }
         } finally {
             savingLockRef.current = false;
@@ -2046,24 +2048,18 @@ export const SlipManager: React.FC<{
                 isHandled: true
             };
 
-            // 二重発生防止: 同一伝票番号の仮納品書が既に存在する場合は新規作成(addSlip)ではなく安全に更新(updateSlip)
-            const existingProv = slips.find(s => s.type === 'provisional' && s.slipNumber === confirmingOutbound.slipNumber);
-            let provId = existingProv?.id;
-            if (existingProv && existingProv.id) {
-                await storage.updateSlip(existingProv.id, cleanForFirestore(provSlip));
-            } else {
-                provId = await storage.addSlip(cleanForFirestore(provSlip));
+            if (!confirmingOutbound.id) {
+                alert('エラー: 出庫伝票IDが見つかりません。');
+                return;
             }
 
-            if (confirmingOutbound.id) await storage.updateSlip(confirmingOutbound.id, { isClosed: true, isHandled: true });
+            const existingProv = slips.find(s => s.type === 'provisional' && s.slipNumber === confirmingOutbound.slipNumber);
+            const rsSlipNo = `${confirmingOutbound.slipNumber}-RES`;
+            const existingReslip = slips.find(s => s.type === 'reslip' && s.slipNumber === rsSlipNo);
 
-            if (missingItems.length > 0) {
-                const rsSlipNo = `${confirmingOutbound.slipNumber}-RES`;
-                const existingReslip = slips.find(s => s.type === 'reslip' && s.slipNumber === rsSlipNo);
-
-                const rs: Slip = {
+            const rsPayload: Omit<Slip, 'id'> | null = missingItems.length > 0
+                ? {
                     ...cleanForFirestore(confirmingOutbound),
-                    id: existingReslip?.id || generateId(),
                     type: 'reslip',
                     items: missingItems,
                     totalAmount: 0,
@@ -2073,27 +2069,43 @@ export const SlipManager: React.FC<{
                     createdAt: Date.now() + 50,
                     note: (confirmingOutbound.note || '') + ' [欠品分再伝票]',
                     isClosed: false
-                };
-
-                let reslipId = existingReslip?.id;
-                if (existingReslip && existingReslip.id) {
-                    await storage.updateSlip(existingReslip.id, cleanForFirestore(rs));
-                } else {
-                    reslipId = await storage.addSlip(cleanForFirestore(rs));
                 }
+                : null;
 
+            const { provId, reslipId } = await storage.confirmDeliveryAtomic({
+                outboundId: confirmingOutbound.id,
+                provSlip: cleanForFirestore(provSlip),
+                existingProvId: existingProv?.id,
+                reslip: rsPayload ? cleanForFirestore(rsPayload) : null,
+                existingReslipId: existingReslip?.id
+            });
+
+            if (missingItems.length > 0 && rsPayload) {
                 setConfirmingOutbound(null);
                 setIssuerName('');
                 handleTabChange('reslip');
                 setPrintingSlips([
-                    ...splitSlipIntoPages({ ...provSlip, id: provId || generateId() } as Slip),
-                    ...splitSlipIntoPages({ ...rs, id: reslipId || generateId() } as Slip)
+                    ...splitSlipIntoPages({ ...provSlip, id: provId } as Slip),
+                    ...splitSlipIntoPages({ ...rsPayload, id: reslipId || generateId() } as Slip)
                 ]);
             } else {
                 setConfirmingOutbound(null);
                 setIssuerName('');
                 handleTabChange('pending');
-                setPrintingSlips(splitSlipIntoPages({ ...provSlip, id: provId || generateId() } as Slip));
+                setPrintingSlips(splitSlipIntoPages({ ...provSlip, id: provId } as Slip));
+            }
+        } catch (e: any) {
+            if (e?.message === 'ALREADY_CONFIRMED') {
+                alert('この出庫伝票は既に別の画面で確定済みです。');
+                setConfirmingOutbound(null);
+                setIssuerName('');
+            } else if (e?.message === 'OUTBOUND_NOT_FOUND') {
+                alert('元の出庫伝票が既に削除されているため、確定できませんでした。');
+                setConfirmingOutbound(null);
+                setIssuerName('');
+            } else {
+                alert(`出庫確定処理に失敗しました（通信または権限エラー）。データは変更されていません。
+詳細: ${e?.message || '不明なエラー'}`);
             }
         } finally {
             savingLockRef.current = false;
@@ -2474,6 +2486,7 @@ export const SlipManager: React.FC<{
     }, []);
 
     const handleClose = () => {
+        if (isSaving || savingLockRef.current) return;
         if (editingSlipId) {
             if (!window.confirm("編集内容が保存されていませんがよろしいですか？")) {
                 return;
@@ -2674,7 +2687,7 @@ export const SlipManager: React.FC<{
             {confirmingOutbound && (
                 <div className="fixed inset-0 z-[110] bg-slate-900/80 flex items-center justify-center p-4">
                     <div className="bg-white rounded-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]">
-                        <div className="p-4 border-b bg-slate-50 font-bold flex justify-between items-center"><h3>出庫実数の確定 (No. {confirmingOutbound.slipNumber})</h3><button onClick={() => { setConfirmingOutbound(null); setIssuerName(''); }}><X /></button></div>
+                        <div className="p-4 border-b bg-slate-50 font-bold flex justify-between items-center"><h3>出庫実数の確定 (No. {confirmingOutbound.slipNumber})</h3><button disabled={isSaving} onClick={() => { if (isSaving || savingLockRef.current) return; setConfirmingOutbound(null); setIssuerName(''); }} className="disabled:opacity-40"><X /></button></div>
                         <div className="p-6 overflow-y-auto space-y-4">
                             <table className="w-full text-sm">
                                 <thead><tr className="border-b text-slate-400 text-xs"><th className="text-left pb-2">品名 / 規格</th><th className="w-20 pb-2 text-center">受注数</th><th className="w-28 pb-2 text-center">出庫確定数</th></tr></thead>
