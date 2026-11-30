@@ -138,13 +138,13 @@ export const normalizeForSearch = (text: string): string => {
     // 6. Unify dimension/multiplication symbols (× ✕ ✖ * ＊ x X -> x)
     normalized = normalized.replace(/[×✕✖✗✘*＊]/g, 'x');
 
-    // 7. Unify hyphens/dashes to "-"
-    normalized = normalized.replace(/[ーｰ－‐‑‒–—―⁃\-]/g, '-');
+    // 7. Unify hyphens/dashes (including U+2212 minus) to "-" and wave dashes (〜/～) to "~"
+    normalized = normalized.replace(/[ーｰ－‐‑‒–—―⁃\-\u2212]/g, '-').replace(/[\u301c\uff5e]/g, '~');
 
-    // 8. Space normalization (full-width to half-width) & collapse spaces around 'x' between digits
+    // 8. Space normalization (full-width to half-width) & collapse spaces around 'x' between digits (including 3 x 9 x 1000)
     normalized = normalized.replace(/　/g, ' ');
     normalized = normalized.replace(/\s+/g, ' ');
-    normalized = normalized.replace(/(\d)\s*x\s*(\d)/g, '$1x$2');
+    normalized = normalized.replace(/(\d)\s*x\s*(?=\d)/g, '$1x');
 
     const result = normalized.trim();
     normalizationCache.set(text, result);

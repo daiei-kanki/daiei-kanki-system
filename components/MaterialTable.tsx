@@ -88,7 +88,11 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
             _searchName: normalizeForSearch(item.name || ''),
             _searchCategory: normalizeForSearch(item.category || ''),
             _searchManufacturer: normalizeForSearch(item.manufacturer || ''),
-            _searchModel: normalizeForSearch(`${item.model || ''} ${item.dimensions || ''} ${item.size || ''}`),
+            _searchModelParts: [
+                normalizeForSearch(item.model || ''),
+                normalizeForSearch(item.dimensions || ''),
+                normalizeForSearch(item.size || '')
+            ],
             _searchLocation: normalizeForSearch(item.location || '')
         }));
     }, [items]);
@@ -274,7 +278,7 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
         return config.direction === 'asc' ? <ArrowUp size={12} /> : <ArrowDown size={12} />;
     };
 
-    const isSearchActive = Object.values(deferredFilters).some(v => v !== '') || showScheduled;
+    const isSearchActive = Object.values(deferredFilters).some(v => normalizeForSearch(v) !== '') || showScheduled;
 
     const filteredItems = React.useMemo(() => {
         if (!isSearchActive) return [];
@@ -285,13 +289,21 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
             const compactTarget = target.replace(/\s+/g, '');
             return tokens.every(tok => target.includes(tok) || compactTarget.includes(tok));
         };
+        const matchModelParts = (parts: string[], queryStr: string) => {
+            const normQ = normalizeForSearch(queryStr);
+            if (!normQ) return true;
+            const tokens = normQ.split(/\s+/).filter(Boolean);
+            return tokens.every(tok =>
+                parts.some(part => part.includes(tok) || part.replace(/\s+/g, '').includes(tok))
+            );
+        };
 
         return searchableItems.filter(item => {
             const baseFilter =
                 matchField(item._searchCategory, deferredFilters.category) &&
                 matchField(item._searchName, deferredFilters.name) &&
                 matchField(item._searchManufacturer, deferredFilters.manufacturer) &&
-                matchField(item._searchModel, deferredFilters.model) &&
+                matchModelParts(item._searchModelParts, deferredFilters.model) &&
                 matchField(item._searchLocation, deferredFilters.location);
             if (!baseFilter) return false;
             if (showScheduled) return !!item.scheduledPriceDate;

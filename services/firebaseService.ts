@@ -20,6 +20,7 @@ import {
 import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
 import { db, auth, googleProvider } from '../firebaseConfig';
 import { Material, Customer, PricingRule, Slip, Estimate, PurchaseOrder, AppSettings } from '../types';
+import { normalizeForSearch } from './searchUtils';
 
 const COLLECTIONS = {
     MATERIALS: 'materials',
@@ -74,17 +75,27 @@ export const subscribeToSettings = (cb: (s: AppSettings | null) => void): Unsubs
 
 export const addMaterial = async (m: Omit<Material, 'id' | 'updatedAt'>) => {
     const { ...data } = m;
-    
-    // 重複チェック: 分類・品名・型式・寸法が全て一致するものを探す
+    const normCat = normalizeForSearch(data.category || '');
+    const normName = normalizeForSearch(data.name || '');
+    const normModel = normalizeForSearch(data.model || '');
+    const normDims = normalizeForSearch(data.dimensions || '');
+
+    // 重複チェック: 表記ゆれ（×↔x、全角半角、スペース有無）を吸収した上で分類・品名・型式・寸法が全て一致するものを探す
     const q = query(
         collection(db, COLLECTIONS.MATERIALS),
-        where('category', '==', data.category),
-        where('name', '==', data.name),
-        where('model', '==', data.model),
-        where('dimensions', '==', data.dimensions)
+        where('category', '==', data.category)
     );
     const snap = await getDocs(q);
-    if (!snap.empty) {
+    const isDuplicate = snap.docs.some(d => {
+        const ex = d.data() as Material;
+        return (
+            normalizeForSearch(ex.category || '') === normCat &&
+            normalizeForSearch(ex.name || '') === normName &&
+            normalizeForSearch(ex.model || '') === normModel &&
+            normalizeForSearch(ex.dimensions || '') === normDims
+        );
+    });
+    if (isDuplicate) {
         throw new Error('DUPLICATE_MATERIAL');
     }
 
