@@ -171,51 +171,96 @@ export const bulkSetCategory = async (ids: string[], newCategory: string) => {
 };
 
 export const importMaterials = async (items: Partial<Material>[]): Promise<{ addedCount: number; updatedCount: number }> => {
-    // 既存資材を取得し、ID一致または「品名＋型式＋寸法＋分類」4項目一致（addMaterialと同一基準）で重複追加を防ぎ上書き更新（upsert）する
+    // 既存資材を取得し、ID一致または正規化4項目一致（addMaterialと同一基準＋分類列省略時の3項目フォールバック）で重複追加を防ぎ上書き更新（upsert）する
     const existingSnap = await getDocs(collection(db, COLLECTIONS.MATERIALS));
     const existingById = new Map<string, Material>();
     const existingByKey = new Map<string, Material>();
+    const existingByNoCatKey = new Map<string, Material>();
 
-    const makeKey = (m: Partial<Material>) => {
-        const name = (m.name || '').trim();
-        const model = (m.model || '').trim();
-        const dims = (m.dimensions || '').trim();
-        const cat = (m.category || '消耗品・雑材').trim();
+    const makeKey = (m: Partial<Material>, includeCategory = true) => {
+        const name = normalizeForSearch(m.name || '');
         if (!name) return null;
-        return [name, model, dims, cat].join('||');
+        const model = normalizeForSearch(m.model || '');
+        const dims = normalizeForSearch(m.dimensions || '');
+        // 型式・寸法が共に空欄の品名のみ資材は、サイズ・メーカーが指定されていればキーに含めて別サイズ同士の潰れを防ぐ
+        const extra = (!model && !dims)
+            ? `${normalizeForSearch((m as any).size || '')}||${normalizeForSearch(m.manufacturer || '')}`
+            : '';
+        if (!includeCategory) {
+            return [name, model, dims, extra].join('||');
+        }
+        const cat = normalizeForSearch(m.category || '消耗品・雑材');
+        return [name, model, dims, cat, extra].join('||');
     };
 
     existingSnap.docs.forEach(d => {
         const mat = { ...(d.data() as any), id: d.id } as Material;
         existingById.set(mat.id, mat);
-        const k = makeKey(mat);
+        const k = makeKey(mat, true);
         if (k && !existingByKey.has(k)) {
             existingByKey.set(k, mat);
+        }
+        const kNoCat = makeKey(mat, false);
+        if (kNoCat && !existingByNoCatKey.has(kNoCat)) {
+            existingByNoCatKey.set(kNoCat, mat);
         }
     });
 
     const operationsById = new Map<string, { ref: any; data: any; merge: boolean; isUpdate: boolean }>();
+    const seenRawIdsInBatch = new Set<string>();
     const now = Date.now();
 
     items.forEach(item => {
         const name = (item.name || '').trim();
         if (!name) return;
+
+        const hasIncomingCategory = typeof item.category === 'string' && item.category.trim() !== '';
         const normalizedItem: Partial<Material> = {
             ...item,
             name,
-            model: (item.model || '').trim(),
-            dimensions: (item.dimensions || '').trim(),
-            category: (item.category || '消耗品・雑材').trim() || '消耗品・雑材'
         };
+        if (typeof item.model === 'string') normalizedItem.model = item.model.trim();
+        if (typeof item.dimensions === 'string') normalizedItem.dimensions = item.dimensions.trim();
+        if (hasIncomingCategory) normalizedItem.category = item.category!.trim();
+        if (typeof item.manufacturer === 'string') normalizedItem.manufacturer = item.manufacturer.trim();
+        if (typeof item.unit === 'string' && item.unit.trim() !== '') normalizedItem.unit = item.unit.trim();
+        if (typeof item.location === 'string') normalizedItem.location = item.location.trim();
+        if (typeof item.notes === 'string') normalizedItem.notes = item.notes.trim();
 
         const rawId = typeof normalizedItem.id === 'string' ? normalizedItem.id.trim() : '';
-        const k = makeKey(normalizedItem);
-        const matched = (rawId && existingById.get(rawId)) || (k ? existingByKey.get(k) : undefined);
+        const kFull = makeKey(normalizedItem, true);
+        const kNoCat = makeKey(normalizedItem, false);
+
+        const byKey = hasIncomingCategory
+            ? (kFull ? existingByKey.get(kFull) : undefined)
+            : (kNoCat ? existingByNoCatKey.get(kNoCat) : undefined);
+
+        let byId = rawId ? existingById.get(rawId) : undefined;
+        if (byId && rawId) {
+            if (seenRawIdsInBatch.has(rawId)) {
+                // Excel上で行コピーして寸法等を書き換えた結果、同一IDがバッチ内で複数回出現した場合：
+                // キーが変わっていれば既存行の上書きではなく新規（またはキー一致先）として扱う
+                const prevKey = makeKey(byId, hasIncomingCategory);
+                const currKey = hasIncomingCategory ? kFull : kNoCat;
+                if (prevKey !== currKey) {
+                    byId = undefined;
+                }
+            } else if (byKey && byKey.id !== byId.id) {
+                // ID一致先を更新すると別IDの既存4項目キーと衝突する場合は、4項目一致側を優先して重複発生を防ぐ
+                byId = undefined;
+            }
+        }
+        if (rawId) seenRawIdsInBatch.add(rawId);
+
+        const matched = byId || byKey;
 
         const { id: _, ...rawData } = normalizedItem as any;
         const cleanData = removeUndefined(rawData);
 
         if (matched) {
+            const oldKeyFull = makeKey(matched, true);
+            const oldKeyNoCat = makeKey(matched, false);
+
             // 既存資材（または同一バッチ内の先行行）に実在庫(>0)があり、取込側の数量が未指定または0の場合は実在庫を保護する
             const existingQty = matched.quantity || 0;
             const incomingQty = cleanData.quantity;
@@ -235,10 +280,26 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
 
             const updatedMat = { ...matched, ...mergedData, id: matched.id } as Material;
             existingById.set(matched.id, updatedMat);
-            if (k) existingByKey.set(k, updatedMat);
+            if (oldKeyFull && existingByKey.get(oldKeyFull)?.id === matched.id) existingByKey.delete(oldKeyFull);
+            if (oldKeyNoCat && existingByNoCatKey.get(oldKeyNoCat)?.id === matched.id) existingByNoCatKey.delete(oldKeyNoCat);
+            const newKeyFull = makeKey(updatedMat, true);
+            const newKeyNoCat = makeKey(updatedMat, false);
+            if (newKeyFull) existingByKey.set(newKeyFull, updatedMat);
+            if (newKeyNoCat) existingByNoCatKey.set(newKeyNoCat, updatedMat);
         } else {
             const ref = doc(collection(db, COLLECTIONS.MATERIALS));
-            const newData = { quantity: 0, ...cleanData, updatedAt: now };
+            const newData = {
+                model: '',
+                dimensions: '',
+                category: '消耗品・雑材',
+                unit: '個',
+                listPrice: 0,
+                sellingPrice: 0,
+                costPrice: 0,
+                quantity: 0,
+                ...cleanData,
+                updatedAt: now
+            };
             operationsById.set(ref.id, {
                 ref,
                 data: newData,
@@ -248,7 +309,10 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
 
             const newMat = { ...newData, id: ref.id } as Material;
             existingById.set(ref.id, newMat);
-            if (k) existingByKey.set(k, newMat);
+            const newKeyFull = makeKey(newMat, true);
+            const newKeyNoCat = makeKey(newMat, false);
+            if (newKeyFull) existingByKey.set(newKeyFull, newMat);
+            if (newKeyNoCat) existingByNoCatKey.set(newKeyNoCat, newMat);
         }
     });
 
