@@ -289,7 +289,8 @@ export const addPricingRule = async (r: Omit<PricingRule, 'id'>) => {
         if ((data.siteName || '').trim() !== targetSite) return false;
         if (targetMatId) {
             if (data.materialId === targetMatId) return true;
-            // materialId未設定または旧IDでも4項目(品名・分類・型式・寸法)が完全一致する同一資材ルールなら統合対象とする
+            // 別の資材IDが設定されているルールは別資材（同一4項目で規格・メーカー違い等）の可能性があるため絶対に上書きしない
+            if (data.materialId) return false;
             return (
                 targetName !== '' &&
                 (data.materialName || '').trim() === targetName &&

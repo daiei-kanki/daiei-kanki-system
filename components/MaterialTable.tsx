@@ -109,15 +109,31 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
     const [scheduledSellingPrice, setScheduledSellingPrice] = React.useState('');
     const [scheduledDate, setScheduledDate] = React.useState('');
 
-    const handlePriceUpdate = async (item: MaterialItem, value: string) => {
-        const price = parseFloat(value);
-        if (isNaN(price)) return;
-        if (!activeCustomer) return;
-        if (price <= 0) {
-            alert('エラー: 単価ルール（固定単価）に0円以下の金額は保存できません。');
+    const initialPriceRef = React.useRef<string>('');
+    const priceSavingRef = React.useRef<boolean>(false);
+
+    const handlePriceUpdate = async (item: MaterialItem, value: string, isBlur: boolean = false) => {
+        if (priceSavingRef.current) return;
+        // 欄をクリックして何も変更せずにフォーカスを外しただけ(onBlur)の場合は保存せず閉じる
+        if (isBlur && value.trim() === initialPriceRef.current.trim()) {
             setEditingPriceId(null);
             return;
         }
+        const price = parseFloat(value);
+        if (isNaN(price)) {
+            setEditingPriceId(null);
+            return;
+        }
+        if (!activeCustomer) return;
+        if (price <= 0) {
+            priceSavingRef.current = true;
+            setEditingPriceId(null);
+            alert('エラー: 単価ルール（固定単価）に0円以下の金額は保存できません。');
+            priceSavingRef.current = false;
+            return;
+        }
+        priceSavingRef.current = true;
+        setEditingPriceId(null);
         try {
             const matchedCust = customers.find(c => c.name === activeCustomer);
             await storage.addPricingRule({
@@ -132,8 +148,11 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
                 method: 'fixed_price',
                 value: price
             });
-            setEditingPriceId(null);
-        } catch (e) { alert('価格の更新に失敗しました。'); }
+        } catch (e) {
+            alert('価格の更新に失敗しました。');
+        } finally {
+            priceSavingRef.current = false;
+        }
     };
 
     const handleListPriceUpdate = async (item: MaterialItem, value: string) => {
@@ -463,10 +482,13 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
                                                         value={tempPrice}
                                                         onChange={e => setTempPrice(e.target.value)}
                                                         onKeyDown={e => {
-                                                            if (e.key === 'Enter') handlePriceUpdate(item, tempPrice);
+                                                            if (e.key === 'Enter') {
+                                                                e.preventDefault();
+                                                                handlePriceUpdate(item, tempPrice, false);
+                                                            }
                                                             if (e.key === 'Escape') setEditingPriceId(null);
                                                         }}
-                                                        onBlur={() => handlePriceUpdate(item, tempPrice)}
+                                                        onBlur={() => handlePriceUpdate(item, tempPrice, true)}
                                                         className="w-20 px-2 py-1 bg-white border-2 border-blue-400 rounded-lg font-black text-blue-600 outline-none shadow-lg text-sm text-right"
                                                     />
                                                 </div>
@@ -474,8 +496,10 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
                                                 <div 
                                                     onClick={() => {
                                                         if (activeCustomer) {
+                                                            const initStr = appliedPrice.toString();
+                                                            initialPriceRef.current = initStr;
                                                             setEditingPriceId(item.id);
-                                                            setTempPrice(appliedPrice.toString());
+                                                            setTempPrice(initStr);
                                                         }
                                                     }}
                                                     className={`text-sm font-black transition-all ${isIndividual ? 'text-blue-600 hover:text-blue-700' : 'text-slate-700 hover:text-blue-500'} ${activeCustomer ? 'cursor-pointer hover:scale-105' : ''}`}
