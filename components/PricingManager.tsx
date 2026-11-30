@@ -140,16 +140,21 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
             byNameKey.get(nName)!.push(item);
         });
 
-        // 既に有効な資材IDを持つ生きた単価ルールの索引 (顧客 + 現場 + 資材ID)
-        const liveRuleScopeSet = new Set<string>();
+        // 既に有効な資材IDを持つ生きた単価ルールの索引 (顧客 + 現場 + 資材ID -> 最新updatedAtとruleId)
+        const liveRuleByScope = new Map<string, { ruleId: string; updatedAt: number; rule: PricingRule }>();
         rules.forEach(r => {
             if (r.materialId && masterItemMap.has(r.materialId)) {
                 const sKey = `${normalizeForSearch(r.customerName)}__${normalizeForSearch(r.siteName || '')}__${r.materialId}`;
-                liveRuleScopeSet.add(sKey);
+                const rTime = r.updatedAt || 0;
+                const prev = liveRuleByScope.get(sKey);
+                if (!prev || rTime > prev.updatedAt) {
+                    liveRuleByScope.set(sKey, { ruleId: r.id, updatedAt: rTime, rule: r });
+                }
             }
         });
 
         // 4項目一致（候補1件）の不整合ルールについて、同一顧客・同一現場・同一資材に複数ある場合は最新(updatedAt最大)の1本だけを自動修復対象にする
+        // ※ 手動で古いルールを先に紐付けた場合でも、不整合側にそれより新しいルール(rTime > liveRule.updatedAt)があれば自動修復対象に残す
         const bestOrphanRuleIdByScope = new Map<string, { ruleId: string; updatedAt: number }>();
         orphanedRulesList.forEach(r => {
             const nName = normalizeForSearch(r.materialName || '');
@@ -160,9 +165,10 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
             if (exact.length === 1) {
                 const targetMat = exact[0];
                 const sKey = `${normalizeForSearch(r.customerName)}__${normalizeForSearch(r.siteName || '')}__${targetMat.id}`;
-                if (!liveRuleScopeSet.has(sKey)) {
+                const rTime = r.updatedAt || 0;
+                const live = liveRuleByScope.get(sKey);
+                if (!live || rTime > live.updatedAt) {
                     const prev = bestOrphanRuleIdByScope.get(sKey);
-                    const rTime = r.updatedAt || 0;
                     if (!prev || rTime > prev.updatedAt) {
                         bestOrphanRuleIdByScope.set(sKey, { ruleId: r.id, updatedAt: rTime });
                     }
@@ -188,11 +194,14 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
             if (exactCandidates.length === 1) {
                 const targetMat = exactCandidates[0];
                 const sKey = `${normalizeForSearch(r.customerName)}__${normalizeForSearch(r.siteName || '')}__${targetMat.id}`;
+                const rTime = r.updatedAt || 0;
+                const live = liveRuleByScope.get(sKey);
+                const bestOrphan = bestOrphanRuleIdByScope.get(sKey);
                 suggestedCandidates = exactCandidates;
-                if (liveRuleScopeSet.has(sKey)) {
+                if (live && live.updatedAt >= rTime) {
                     reasonType = 'duplicate_live';
-                    reasonLabel = '同一資材に有効な単価ルールが既に存在（重複のため自動付け替え除外）';
-                } else if (bestOrphanRuleIdByScope.get(sKey)?.ruleId !== r.id) {
+                    reasonLabel = '同一資材に有効な新しい単価ルールが既に存在（重複のため自動付け替え除外）';
+                } else if (bestOrphan && bestOrphan.ruleId !== r.id) {
                     reasonType = 'duplicate_orphan';
                     reasonLabel = '同一資材に別の新しい単価ルールが存在（旧ルール重複のため自動付け替え除外）';
                 } else {
@@ -245,6 +254,51 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
     };
 
     const handleManualRelinkRule = async (rule: PricingRule, targetMat: MaterialItem) => {
+        // 同一顧客・現場・対象資材に対して、このルールより新しい別の単価ルール（有効ルールまたは4項目完全一致の新しい不整合ルール）が存在するか確認
+        const normCust = normalizeForSearch(rule.customerName);
+        const normSite = normalizeForSearch(rule.siteName || '');
+        const rTime = rule.updatedAt || 0;
+        const newerOrphan = orphanedDiagnostics.find(d =>
+            d.rule.id !== rule.id &&
+            normalizeForSearch(d.rule.customerName) === normCust &&
+            normalizeForSearch(d.rule.siteName || '') === normSite &&
+            d.suggestedCandidates.length === 1 &&
+            d.suggestedCandidates[0].id === targetMat.id &&
+            (d.rule.updatedAt || 0) > rTime
+        );
+        const existingLiveRules = rules.filter(r =>
+            r.id !== rule.id &&
+            r.materialId === targetMat.id &&
+            normalizeForSearch(r.customerName) === normCust &&
+            normalizeForSearch(r.siteName || '') === normSite
+        );
+        const newerLive = existingLiveRules.find(r => (r.updatedAt || 0) > rTime);
+
+        if (newerOrphan || newerLive) {
+            const newerRule = newerOrphan?.rule || newerLive!;
+            const newerVal = newerRule.method === 'fixed_price' ? `¥${newerRule.value.toLocaleString()}` : `${newerRule.value}%`;
+            const currVal = rule.method === 'fixed_price' ? `¥${rule.value.toLocaleString()}` : `${rule.value}%`;
+            const proceedWithNewer = window.confirm(
+                `⚠️ 同一顧客・同一現場・同一資材に、このルール（${currVal}）より新しい単価ルール（${newerVal}）が存在します。\n\n` +
+                `古いルールではなく、新しい単価ルール（${newerVal}）を優先してこの資材へ紐付けますか？\n` +
+                `（OKを押すと新しい単価ルール ${newerVal} を紐付けます）`
+            );
+            if (!proceedWithNewer) return;
+            setIsSaving(true);
+            try {
+                await storage.updatePricingRule(newerRule.id, { materialId: targetMat.id }, { preserveTimestamp: true });
+                if (manualSearchRuleId === rule.id || manualSearchRuleId === newerRule.id) {
+                    setManualSearchRuleId(null);
+                    setManualSearchQuery('');
+                }
+            } catch (err: any) {
+                alert(`紐付けに失敗しました: ${err?.message || '不明なエラー'}`);
+            } finally {
+                setIsSaving(false);
+            }
+            return;
+        }
+
         if (!window.confirm(
             `以下の単価ルールを選択した資材へ紐付けますか？\n\n` +
             `【ルール】${rule.customerName} (${rule.siteName || '全現場共通'}) / ${rule.materialName || '(未設定)'} / 型式:${rule.model || 'なし'} / 寸法:${rule.dimensions || 'なし'}\n` +
