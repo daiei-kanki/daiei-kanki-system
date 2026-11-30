@@ -1289,8 +1289,15 @@ export const SlipManager: React.FC<{
     const findCustomerByName = useCallback((name: string): Customer | undefined => {
         if (!name) return undefined;
         const norm = normalizeForSearch(name);
-        return customers.find(c => c.name === name) || customers.find(c => normalizeForSearch(c.name) === norm);
-    }, [customers]);
+        const direct = customers.find(c => c.name === name) || customers.find(c => normalizeForSearch(c.name) === norm);
+        if (direct) return direct;
+        // 顧客名変更前に作った見積を「採用・伝票へ」で変換した際など、旧顧客名から既存伝票の customerId 経由で改名後の顧客レコードを解決する
+        const linkedSlip = slips.find(sl => sl.customerId && (sl.customerName === name || normalizeForSearch(sl.customerName || '') === norm));
+        if (linkedSlip?.customerId) {
+            return customers.find(c => c.id === linkedSlip.customerId);
+        }
+        return undefined;
+    }, [customers, slips]);
 
     const findCustomerForSlip = useCallback((s: Slip): Customer | undefined => {
         if (s.customerId) {
@@ -1301,11 +1308,31 @@ export const SlipManager: React.FC<{
     }, [customers, findCustomerByName]);
 
     const isSlipMatchingCustomer = useCallback((s: Slip, targetName: string, targetCustomer?: Customer): boolean => {
-        if (targetCustomer?.id && s.customerId) {
-            return s.customerId === targetCustomer.id;
+        const normTarget = normalizeForSearch(targetName || '');
+        // 伝票の customerId が現在の顧客台帳に実在するか確認（顧客を削除して同名で再登録した場合、古い customerId は台帳に無いため名前照合へフォールバックさせる）
+        const slipLiveCustomer = s.customerId ? customers.find(c => c.id === s.customerId) : undefined;
+
+        if (slipLiveCustomer) {
+            // (1) targetCustomer と ID が一致する場合は一致
+            if (targetCustomer?.id && slipLiveCustomer.id === targetCustomer.id) return true;
+            // (2) 同名の顧客レコードが複数登録されている場合も、同じ顧客名帯として一括請求書に漏れなく含める
+            if (normalizeForSearch(slipLiveCustomer.name) === normTarget) return true;
+            // (3) 伝票が台帳上の別名の生きた顧客に紐づいている場合（改名後の顧客に紐づく旧名伝票など）は、未紐付け旧名帯の請求書へ二重混入させない
+            return false;
         }
-        return s.customerName === targetName || normalizeForSearch(s.customerName || '') === normalizeForSearch(targetName);
-    }, []);
+
+        // 伝票に実在する customerId が無い場合：既存の別伝票から改名先顧客が引ける場合はその顧客と照合
+        const resolvedCust = findCustomerForSlip(s);
+        if (resolvedCust) {
+            if (targetCustomer?.id && resolvedCust.id === targetCustomer.id) return true;
+            return normalizeForSearch(resolvedCust.name) === normTarget;
+        }
+
+        if (targetCustomer) {
+            return normalizeForSearch(s.customerName || '') === normalizeForSearch(targetCustomer.name) || normalizeForSearch(s.customerName || '') === normTarget;
+        }
+        return s.customerName === targetName || normalizeForSearch(s.customerName || '') === normTarget;
+    }, [customers, findCustomerForSlip]);
 
     const existingSiteNames = useMemo(() => {
         if (!customerName) return [];
@@ -2576,11 +2603,15 @@ export const SlipManager: React.FC<{
         const keywords = historySearchQuery.toLowerCase().trim().split(/[\s\u3000]+/).filter(k => k.length > 0);
         const [y, m] = targetMonth.split('-').map(Number);
 
-        // Filter logic: Check customer/site name OR item details
+        // Filter logic: Check customer/site name (including renamed canonical customer name) OR item details
         const matches = (s: Slip) => {
             if (keywords.length === 0) return true;
+            const canonicalCustName = (findCustomerForSlip(s)?.name || '').toLowerCase();
             return keywords.every(q => {
-                const metaMatch = s.customerName.toLowerCase().includes(q) || (s.constructionName || '').toLowerCase().includes(q);
+                const metaMatch =
+                    s.customerName.toLowerCase().includes(q) ||
+                    canonicalCustName.includes(q) ||
+                    (s.constructionName || '').toLowerCase().includes(q);
                 if (metaMatch) return true;
                 // Check items
                 return s.items.some(i =>
