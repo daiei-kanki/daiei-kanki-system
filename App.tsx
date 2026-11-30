@@ -153,6 +153,64 @@ const App: React.FC = () => {
         };
     }, [currentUser, isAuthLoading]);
 
+    // No.120: 稼働中の値の食い違う重複単価ルール3組を田中さん決定の1本ずつに収束（余剰12本＋組3の旧ID重複3本を削除）
+    const cleanedNo120Ref = useRef<Set<string>>(new Set());
+    useEffect(() => {
+        if (pricingRules.length === 0) return;
+        const ruleIdSet = new Set(pricingRules.map(r => r.id));
+        const groupsToClean: { keepId: string; deleteIds: string[] }[] = [
+            {
+                // 組1: 佐藤冷熱 / 冷媒管 PC-2320 6.35×9.52 -> 固定 24,000円 (kW2wlwwPqF7pFtFXUyEr) を残す
+                keepId: 'kW2wlwwPqF7pFtFXUyEr',
+                deleteIds: [
+                    'tIBuhpi91AcE05rgkILG',
+                    'FtbcUvZ7ypqPoltjGeWB',
+                    'NKpgJQ7psuwzP1VpK4yA',
+                    'g2N4GpTSyJBVaHte1Mjc',
+                    'XDJlzHNXOxDxJkkU2bUy',
+                    '9pz53Njx2xfETKhj4PMQ',
+                    'nMXwLeF8vqRnyegI7FRh',
+                    'TIAhsDCvECr4wI0mCi1H',
+                    'hxqubqh4f8q4hsU6hP2o',
+                    'bOFYnQvYCVsexRQRGiBx'
+                ]
+            },
+            {
+                // 組2: 道東電機（株） / 冷媒管 PC-2420 6.35×12.7 -> 固定 39,600円 (NCnDNRYKxTPurrwRbLvx) を残す
+                keepId: 'NCnDNRYKxTPurrwRbLvx',
+                deleteIds: [
+                    'nnVRPCGWygN21kIwYlKk'
+                ]
+            },
+            {
+                // 組3: 佐藤冷熱 / スマートダクト AD-14 -> 固定 2,960円 (i592c5yHp6H5kU4zl3Qc) を残す
+                keepId: 'i592c5yHp6H5kU4zl3Qc',
+                deleteIds: [
+                    'dms9hDj5dQQlWDIxH2Jy',
+                    'RUBDE9UWdzGTajeFTplm',
+                    'VJrdS0iBhH1UxSTDKa7L',
+                    'kUGNuHExexdMOIKF2VJv'
+                ]
+            }
+        ];
+
+        const toDelete: string[] = [];
+        groupsToClean.forEach(g => {
+            if (ruleIdSet.has(g.keepId)) {
+                g.deleteIds.forEach(dId => {
+                    if (ruleIdSet.has(dId) && !cleanedNo120Ref.current.has(dId)) {
+                        cleanedNo120Ref.current.add(dId);
+                        toDelete.push(dId);
+                    }
+                });
+            }
+        });
+
+        if (toDelete.length > 0) {
+            Promise.all(toDelete.map(id => storage.deletePricingRule(id))).catch(console.error);
+        }
+    }, [pricingRules]);
+
     // 改定予定日チェック：改定日になった資材を自動適用
     useEffect(() => {
         if (items.length === 0) return;
