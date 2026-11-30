@@ -1099,8 +1099,11 @@ export const SlipManager: React.FC<{
         return () => window.removeEventListener('resize', handleResize);
     }, []);
 
-    const [customerName, setCustomerName] = useState<string>(defaultCustomer || '');
-    const [siteName, setSiteName] = useState(defaultSite || '');
+    const initialCartReturnItem = !defaultCustomer && !defaultSite && cart.length > 0
+        ? cart.find(c => (c as any).rawCustomerName || (c as any).rawSiteName) as any
+        : undefined;
+    const [customerName, setCustomerName] = useState<string>(defaultCustomer || initialCartReturnItem?.rawCustomerName || '');
+    const [siteName, setSiteName] = useState(defaultSite || initialCartReturnItem?.rawSiteName || '');
     const [orderingPerson, setOrderingPerson] = useState('');
     const [customerOrderNumber, setCustomerOrderNumber] = useState('');
     const [receivingPerson, setReceivingPerson] = useState('');
@@ -1187,27 +1190,62 @@ export const SlipManager: React.FC<{
         });
     }, [slips, coverSyncTick]);
 
-    useEffect(() => {
-        if (cart.length === 0 || editingSlipId) return;
+    const stashedReturnCartRef = useRef<Map<string, SlipItem[]>>(new Map());
 
-        if (activeMode === 'return') {
-            const normCust = normalizeForSearch(customerName);
-            const normSite = normalizeForSearch(siteName);
-            const filtered = cart.filter(item => {
-                const hCust = (item as any).historyCustomerName;
-                const hSite = (item as any).historySiteName;
-                if (hCust && hCust !== normCust) return false;
-                if (hSite && hSite !== normSite) return false;
-                return true;
-            });
-            if (filtered.length !== cart.length) {
-                onUpdateCart(filtered);
+    // 顧客・現場・出庫/返品モードが変わった時は検索候補のチェック状態を必ずクリアし、前の現場や通常出庫でのチェック持ち越しを防ぐ
+    useEffect(() => {
+        setSelectedSuggestions(prev => (prev.size > 0 ? new Map() : prev));
+    }, [customerName, siteName, activeMode]);
+
+    // 通常出庫から返品処理へ切り替えた際、カート内の正の数量をマイナス数量へ揃える
+    useEffect(() => {
+        if (activeMode === 'return' && cart.some(i => i.quantity > 0)) {
+            onUpdateCart(prev => prev.map(i => i.quantity > 0 ? { ...i, quantity: -Math.abs(i.quantity) } : i));
+        }
+    }, [activeMode, cart, onUpdateCart]);
+
+    useEffect(() => {
+        if (activeMode !== 'return') return;
+
+        const normCust = normalizeForSearch(customerName);
+        const normSite = siteName.trim() ? normalizeForSearch(formatSiteName(siteName)) : '';
+        const currentBucketKey = `${normCust}__${normSite}`;
+
+        // 現在のカート内に別現場・別顧客の履歴行があればその元の現場バケットへ退避する（新規・修正モード共通）
+        const matchingRows: SlipItem[] = [];
+        const mismatchedByBucket = new Map<string, SlipItem[]>();
+
+        cart.forEach(item => {
+            const hCust = (item as any).historyCustomerName;
+            const hSite = (item as any).historySiteName;
+            if ((hCust && hCust !== normCust) || (hSite && hSite !== normSite)) {
+                const bKey = `${hCust || normCust}__${hSite || ''}`;
+                if (!mismatchedByBucket.has(bKey)) mismatchedByBucket.set(bKey, []);
+                mismatchedByBucket.get(bKey)!.push(item);
+            } else {
+                matchingRows.push(item);
             }
+        });
+
+        if (mismatchedByBucket.size > 0) {
+            mismatchedByBucket.forEach((rows, bKey) => {
+                stashedReturnCartRef.current.set(bKey, rows);
+            });
+            const restored = normSite ? (stashedReturnCartRef.current.get(currentBucketKey) || []) : [];
+            if (restored.length > 0) {
+                stashedReturnCartRef.current.delete(currentBucketKey);
+            }
+            onUpdateCart([...matchingRows, ...restored]);
             return;
         }
-        
-        // No.116: 見積から移した行・資材表から足した行・手で打った単価が顧客名や現場名の入力で黙って書き換わらないよう自動上書きは行わない
-    }, [customerName, siteName, pricingRules, masterItems, onUpdateCart, activeMode]);
+
+        // 1文字消してすぐ打ち戻した時など、退避していた同じ顧客・現場の行があれば復元する
+        if (normCust && normSite && matchingRows.length === 0 && stashedReturnCartRef.current.has(currentBucketKey)) {
+            const restored = stashedReturnCartRef.current.get(currentBucketKey)!;
+            stashedReturnCartRef.current.delete(currentBucketKey);
+            onUpdateCart(restored);
+        }
+    }, [customerName, siteName, activeMode, cart, onUpdateCart]);
 
     const { pendingOutbounds, archivedSlips, reslips } = useMemo(() => {
         const pending: Slip[] = []; const archived: Slip[] = []; const res: Slip[] = [];
@@ -1273,14 +1311,15 @@ export const SlipManager: React.FC<{
         if (!customerName) return [];
         const targetCust = findCustomerByName(customerName);
         const sites = new Set<string>();
-        // 実納品実績（仮納品書・納品書）がある現場名のみを取得（customerId優先）
+        // 実納品実績（仮納品書・納品書で実出庫数>0の明細があるもの）の現場名を取得（現場名空欄の伝票は「一般・共通」として扱う）
         slips.forEach(s => {
             if (
                 isSlipMatchingCustomer(s, customerName, targetCust) &&
                 (s.type === 'provisional' || s.type === 'delivery') &&
-                s.constructionName && s.constructionName.trim()
+                Array.isArray(s.items) &&
+                s.items.some(it => (it.deliveredQuantity !== undefined ? it.deliveredQuantity : (it.quantity || 0)) > 0)
             ) {
-                sites.add(s.constructionName.trim());
+                sites.add(formatSiteName(s.constructionName));
             }
         });
         return Array.from(sites).sort();
@@ -1325,13 +1364,13 @@ export const SlipManager: React.FC<{
         }>();
 
         const normalizedCustomer = normalizeForSearch(customerName);
-        const normalizedSiteName = normalizeForSearch(siteName);
+        const normalizedSiteName = normalizeForSearch(formatSiteName(siteName));
         const targetCust = findCustomerByName(customerName);
 
         const matchingSlips = slips.filter(s => {
             if (s.id === editingSlipId) return false;
             const isCustMatch = isSlipMatchingCustomer(s, customerName, targetCust);
-            const isSiteMatch = normalizeForSearch(s.constructionName || '') === normalizedSiteName;
+            const isSiteMatch = normalizeForSearch(formatSiteName(s.constructionName)) === normalizedSiteName;
             return isCustMatch && isSiteMatch;
         });
 
@@ -1449,7 +1488,7 @@ export const SlipManager: React.FC<{
 
         return Array.from(historyMap.values())
             .map((entry) => {
-                const historyKey = `hist__${entry.name}__${entry.model}__${entry.dims}__${entry.price}__${entry.month}`;
+                const historyKey = `hist__${normalizedSiteName}__${entry.name}__${entry.model}__${entry.dims}__${entry.price}__${entry.month}`;
                 const origId = (entry.item as any).originalMaterialId || (entry.item.id && entry.item.id !== 'hist' && !entry.item.id.startsWith('hist__') ? entry.item.id.split('__')[0] : undefined);
                 return {
                     ...entry.item,
@@ -1462,6 +1501,8 @@ export const SlipManager: React.FC<{
                     historyMonth: entry.month,
                     historySiteName: normalizedSiteName,
                     historyCustomerName: normalizedCustomer,
+                    rawSiteName: siteName.trim(),
+                    rawCustomerName: customerName.trim(),
                     sourceSlipNos: Array.from(entry.sourceSlipNos),
                     appliedPrice: entry.price
                 };
@@ -1667,8 +1708,23 @@ export const SlipManager: React.FC<{
             const prevOrderDate = targetSlip?.orderDate;
             const isProvEdit = editingSlipId && archivedSlips.find(s => s.id === editingSlipId)?.type === 'provisional';
 
+            if (activeMode === 'return') {
+                const normCust = normalizeForSearch(customerName);
+                const normSite = normalizeForSearch(formatSiteName(siteName));
+                const wrongSiteItem = cart.find(i => {
+                    const hCust = (i as any).historyCustomerName;
+                    const hSite = (i as any).historySiteName;
+                    return (hCust && hCust !== normCust) || (hSite && hSite !== normSite);
+                });
+                if (wrongSiteItem) {
+                    setIsSaving(false);
+                    savingLockRef.current = false;
+                    return alert('別の現場または顧客の納品履歴から追加された明細が含まれています。現在の現場の納品履歴から選び直してください。');
+                }
+            }
+
             const processedItems = cart.map((i: SlipItem) => {
-                const qty = i.quantity;
+                const qty = activeMode === 'return' ? -Math.abs(Number(i.quantity) || 0) : i.quantity;
                 const rawPrefix = i.id.includes('__') ? i.id.split('__')[0] : i.id;
                 const realId = (i as any).originalMaterialId || (rawPrefix !== 'hist' ? rawPrefix : (masterItems.find(m => m.name === i.name && (m.model || '') === (i.model || '') && (m.dimensions || '') === (i.dimensions || ''))?.id || generateId()));
                 // 仮納品書の修正時、元のdeliveredQuantityを保持する（未設定時はqtyを使用）
@@ -1823,7 +1879,7 @@ export const SlipManager: React.FC<{
             }, 0);
 
             const canonicalSiteName = activeMode === 'return'
-                ? (existingSiteNames.find(es => normalizeForSearch(es) === normalizeForSearch(siteName.trim())) || siteName.trim())
+                ? (existingSiteNames.find(es => es === siteName.trim()) || existingSiteNames.find(es => normalizeForSearch(es) === normalizeForSearch(siteName.trim())) || siteName.trim())
                 : siteName;
 
             const matchedCustomer = findCustomerByName(customerName);
@@ -2440,9 +2496,11 @@ export const SlipManager: React.FC<{
         }
         setPreEditTab(activeTab); // 編集前のタブを記憶
         setEditingSlipId(s.id);
-        setActiveMode(s.type === 'return' ? 'return' : 'sales'); // 伝票タイプに合わせてモードを切り替え
+        const isRet = s.type === 'return';
+        const editSiteName = isRet ? formatSiteName(s.constructionName) : (s.constructionName || '');
+        setActiveMode(isRet ? 'return' : 'sales'); // 伝票タイプに合わせてモードを切り替え
         setCustomerName(s.customerName);
-        setSiteName(s.constructionName || '');
+        setSiteName(editSiteName);
         setOrderingPerson(s.orderingPerson || '');
         setCustomerOrderNumber(s.customerOrderNumber || '');
         setReceivingPerson(s.receivingPerson || '');
@@ -2451,7 +2509,17 @@ export const SlipManager: React.FC<{
         setTime(s.deliveryTime);
         setDest(s.deliveryDestination);
         setNote(s.note || '');
-        onUpdateCart(s.items.map(item => ({ ...item, id: `${item.id}__${generateId()}` })));
+        stashedReturnCartRef.current.clear();
+        onUpdateCart(s.items.map(item => ({
+            ...item,
+            id: `${item.id}__${generateId()}`,
+            ...(isRet ? {
+                historySiteName: (item as any).historySiteName || normalizeForSearch(formatSiteName(s.constructionName)),
+                historyCustomerName: (item as any).historyCustomerName || normalizeForSearch(s.customerName),
+                rawSiteName: editSiteName,
+                rawCustomerName: s.customerName
+            } : {})
+        } as any)));
         handleTabChange('create');
     };
 
@@ -2949,7 +3017,14 @@ export const SlipManager: React.FC<{
                                                                 </span>
                                                             </div>
                                                             {filteredSiteSuggestions.map(s => {
-                                                                const count = slips.filter(slip => slip.customerName === customerName && slip.constructionName === s && (slip.type === 'provisional' || slip.type === 'delivery')).length;
+                                                                const targetCust = findCustomerByName(customerName);
+                                                                const count = slips.filter(slip =>
+                                                                    isSlipMatchingCustomer(slip, customerName, targetCust) &&
+                                                                    formatSiteName(slip.constructionName) === s &&
+                                                                    (slip.type === 'provisional' || slip.type === 'delivery') &&
+                                                                    Array.isArray(slip.items) &&
+                                                                    slip.items.some(it => (it.deliveredQuantity !== undefined ? it.deliveredQuantity : (it.quantity || 0)) > 0)
+                                                                ).length;
                                                                 return (
                                                                     <div 
                                                                         key={s} 
