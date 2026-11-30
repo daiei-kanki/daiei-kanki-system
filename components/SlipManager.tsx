@@ -1335,6 +1335,8 @@ export const SlipManager: React.FC<{
             return isCustMatch && isSiteMatch;
         });
 
+        const stripSpecialSuffix = (n: string) => (n || '').replace(/\s*※(特値|市内手配)/g, '').trim();
+
         // 第1パス: 実納品（仮納品書・納品書）を先に集計（updatedAt降順による順序依存を排除）
         matchingSlips.forEach(s => {
             if (s.type === 'provisional' || s.type === 'delivery') {
@@ -1345,10 +1347,11 @@ export const SlipManager: React.FC<{
                     // 先売上済等で0円納品された行(appliedPrice === 0)も標準売価へ置き換えず0円として保持する
                     const itemPrice = (item.appliedPrice !== undefined && item.appliedPrice !== null) ? item.appliedPrice : (item.sellingPrice || 0);
                     const itemMonth = item.date?.slice(0, 7) || month;
-                    const key = `${item.name}__${item.model || ''}__${item.dimensions || ''}__${itemPrice}__${itemMonth}`;
+                    const baseName = stripSpecialSuffix(item.name);
+                    const key = `${baseName}__${item.model || ''}__${item.dimensions || ''}__${itemPrice}__${itemMonth}`;
                     if (!historyMap.has(key)) {
                         historyMap.set(key, { 
-                            name: item.name, model: item.model || '', dims: item.dimensions || '', 
+                            name: baseName, model: item.model || '', dims: item.dimensions || '', 
                             price: itemPrice, month: itemMonth, 
                             totalDelivered: 0, totalReturned: 0, item, sourceSlipNos: new Set<string>() 
                         });
@@ -1361,7 +1364,41 @@ export const SlipManager: React.FC<{
             }
         });
 
-        // 第2パス: 返品伝票および仮納品書内のマイナス出庫行を突合（historyMonth を最優先し、月跨ぎ返品でも納品残から正確に減算）
+        // 第2パス: 返品伝票および仮納品書内のマイナス出庫行を突合
+        // 伝票の保存順(updatedAt)や同一伝票内の明細順序によって自由入力行が先に特定月の納品枠を食い潰すのを防ぐため、
+        // (2A) 明示的な historyMonth を持つ候補由来行を全伝票横断で先に減算し、(2B) 自由入力行・フォールバック行を後から古い月順に減算する
+        const deductFromFallbackCandidates = (baseName: string, model: string, dims: string, itemPrice: number, amount: number, preferredMonth?: string) => {
+            let remaining = amount;
+            const candidates = Array.from(historyMap.values())
+                .filter(e => stripSpecialSuffix(e.name) === baseName && e.model === model && e.dims === dims)
+                .sort((a, b) => {
+                    if (preferredMonth) {
+                        const monthMatchA = a.month === preferredMonth ? 0 : 1;
+                        const monthMatchB = b.month === preferredMonth ? 0 : 1;
+                        if (monthMatchA !== monthMatchB) return monthMatchA - monthMatchB;
+                    }
+                    const priceMatchA = a.price === itemPrice ? 0 : 1;
+                    const priceMatchB = b.price === itemPrice ? 0 : 1;
+                    if (priceMatchA !== priceMatchB) return priceMatchA - priceMatchB;
+                    return a.month.localeCompare(b.month);
+                });
+            for (const cand of candidates) {
+                const avail = cand.totalDelivered - cand.totalReturned;
+                if (avail > 0) {
+                    const deduct = Math.min(avail, remaining);
+                    cand.totalReturned += deduct;
+                    remaining -= deduct;
+                    if (remaining <= 0) break;
+                }
+            }
+            if (remaining > 0 && candidates.length > 0) {
+                candidates[0].totalReturned += remaining;
+            }
+        };
+
+        const explicitMonthReturns: { baseName: string; model: string; dims: string; itemPrice: number; targetMonth: string; retQty: number }[] = [];
+        const fallbackReturns: { baseName: string; model: string; dims: string; itemPrice: number; targetMonth: string; retQty: number }[] = [];
+
         matchingSlips.forEach(s => {
             if (s.type === 'return' || s.type === 'provisional' || s.type === 'delivery') {
                 const month = s.date.slice(0, 7);
@@ -1375,36 +1412,39 @@ export const SlipManager: React.FC<{
                     }
                     if (retQty <= 0) return;
                     const itemPrice = (item.appliedPrice !== undefined && item.appliedPrice !== null) ? item.appliedPrice : (item.sellingPrice || 0);
-                    const targetMonth = (item as any).historyMonth || item.date?.slice(0, 7) || month;
-                    const key = `${item.name}__${item.model || ''}__${item.dimensions || ''}__${itemPrice}__${targetMonth}`;
-                    if (historyMap.has(key)) {
-                        historyMap.get(key)!.totalReturned += retQty;
+                    const baseName = stripSpecialSuffix(item.name);
+                    const model = item.model || '';
+                    const dims = item.dimensions || '';
+                    const explicitMonth = (item as any).historyMonth;
+                    if (explicitMonth) {
+                        explicitMonthReturns.push({ baseName, model, dims, itemPrice, targetMonth: explicitMonth, retQty });
                     } else {
-                        // historyMonth無しの過去データや単価・月跨ぎフォールバック: 同一品目・規格の納品枠から古い順に減算
-                        let remaining = retQty;
-                        const candidates = Array.from(historyMap.values())
-                            .filter(e => e.name === item.name && e.model === (item.model || '') && e.dims === (item.dimensions || ''))
-                            .sort((a, b) => {
-                                const priceMatchA = a.price === itemPrice ? 0 : 1;
-                                const priceMatchB = b.price === itemPrice ? 0 : 1;
-                                if (priceMatchA !== priceMatchB) return priceMatchA - priceMatchB;
-                                return a.month.localeCompare(b.month);
-                            });
-                        for (const cand of candidates) {
-                            const avail = cand.totalDelivered - cand.totalReturned;
-                            if (avail > 0) {
-                                const deduct = Math.min(avail, remaining);
-                                cand.totalReturned += deduct;
-                                remaining -= deduct;
-                                if (remaining <= 0) break;
-                            }
-                        }
-                        if (remaining > 0 && candidates.length > 0) {
-                            candidates[0].totalReturned += remaining;
-                        }
+                        fallbackReturns.push({ baseName, model, dims, itemPrice, targetMonth: item.date?.slice(0, 7) || month, retQty });
                     }
                 });
             }
+        });
+
+        // (2A) historyMonth 明示行を先に引当（対象月の残を超える分があれば他月の残へ溢れさせる）
+        explicitMonthReturns.forEach(r => {
+            const key = `${r.baseName}__${r.model}__${r.dims}__${r.itemPrice}__${r.targetMonth}`;
+            const exactBucket = historyMap.get(key);
+            if (exactBucket) {
+                const avail = Math.max(0, exactBucket.totalDelivered - exactBucket.totalReturned);
+                const deduct = Math.min(avail, r.retQty);
+                exactBucket.totalReturned += deduct;
+                const overflow = r.retQty - deduct;
+                if (overflow > 0) {
+                    deductFromFallbackCandidates(r.baseName, r.model, r.dims, r.itemPrice, overflow, r.targetMonth);
+                }
+            } else {
+                deductFromFallbackCandidates(r.baseName, r.model, r.dims, r.itemPrice, r.retQty, r.targetMonth);
+            }
+        });
+
+        // (2B) 自由入力行・historyMonth無し行を後から古い納品月順に引当
+        fallbackReturns.forEach(r => {
+            deductFromFallbackCandidates(r.baseName, r.model, r.dims, r.itemPrice, r.retQty);
         });
 
         return Array.from(historyMap.values())
@@ -1653,28 +1693,59 @@ export const SlipManager: React.FC<{
             });
 
             if (activeMode === 'return') {
+                const stripSpecial = (n: string) => (n || '').replace(/\s*※(特値|市内手配)/g, '').trim();
                 const returnTotalsByKey = new Map<string, { name: string; totalQty: number; avail?: number }>();
+                const returnTotalsBySpec = new Map<string, { name: string; totalQty: number; totalAvail: number; hasMatch: boolean }>();
+
                 processedItems.forEach(i => {
+                    const baseName = stripSpecial(i.name);
+                    const model = i.model || '';
+                    const dims = i.dimensions || '';
+                    const specKey = `${baseName}__${model}__${dims}`;
                     const rawHistKey = typeof (i as any).historyKey === 'string' ? (i as any).historyKey.replace(/__\d+$/, '') : '';
                     const itemPrice = i.appliedPrice ?? 0;
-                    const exactHist = siteHistoryItems.find(h =>
-                        (rawHistKey && h.historyKey === rawHistKey) ||
-                        ((i as any).historyMonth && h.name === i.name && (h.model || '') === (i.model || '') && (h.dimensions || '') === (i.dimensions || '') && h.appliedPrice === itemPrice && h.historyMonth === (i as any).historyMonth)
+                    const explicitMonth = (i as any).historyMonth;
+
+                    // 同一資材(品名・型式・寸法)の全月合計の残数を集計（候補行＋自由入力行の組み合わせで全体残を超えるケースも検出）
+                    const allSpecBuckets = siteHistoryItems.filter(h =>
+                        stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims
                     );
-                    const fallbackHist = exactHist || siteHistoryItems.find(h =>
-                        h.name === i.name && (h.model || '') === (i.model || '') && (h.dimensions || '') === (i.dimensions || '') && h.appliedPrice === itemPrice
-                    ) || siteHistoryItems.find(h =>
-                        h.name === i.name && (h.model || '') === (i.model || '') && (h.dimensions || '') === (i.dimensions || '')
-                    );
-                    const matchedHist = exactHist || fallbackHist;
-                    // 候補行と自由入力行で同一資材を分けて入力した場合も同一の履歴枠キーに合算する
+                    const totalSpecAvail = allSpecBuckets.reduce((sum, h) => sum + (h.availableQuantity || 0), 0);
+                    const prevSpec = returnTotalsBySpec.get(specKey);
+                    if (prevSpec) {
+                        prevSpec.totalQty += Math.abs(i.quantity);
+                    } else {
+                        returnTotalsBySpec.set(specKey, {
+                            name: i.name,
+                            totalQty: Math.abs(i.quantity),
+                            totalAvail: totalSpecAvail,
+                            hasMatch: allSpecBuckets.length > 0
+                        });
+                    }
+
+                    // historyMonth が指定された候補行は、その月の納品枠のみと照合する（対象月が残0で消えた時に別月の残数へすり替わるのを防ぐ）
+                    const exactHist = explicitMonth
+                        ? (siteHistoryItems.find(h =>
+                            (rawHistKey && h.historyKey === rawHistKey) ||
+                            (stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.appliedPrice === itemPrice && h.historyMonth === explicitMonth)
+                          ) || siteHistoryItems.find(h =>
+                            stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.historyMonth === explicitMonth
+                          ))
+                        : undefined;
+
+                    const fallbackHist = !explicitMonth
+                        ? (siteHistoryItems.find(h =>
+                            stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.appliedPrice === itemPrice
+                          ) || allSpecBuckets[0])
+                        : undefined;
+
+                    const matchedHist = explicitMonth ? exactHist : fallbackHist;
                     const k = matchedHist
                         ? matchedHist.historyKey
-                        : (rawHistKey || `${i.name}__${i.model || ''}__${i.dimensions || ''}__${itemPrice}__${(i as any).historyMonth || ''}`);
-                    // 伝票修正時も含め、常に最新の納品残(siteHistoryItemsのavailableQuantity)を最優先で比較する
+                        : (rawHistKey || `${baseName}__${model}__${dims}__${itemPrice}__${explicitMonth || ''}`);
                     const avail = matchedHist
                         ? matchedHist.availableQuantity
-                        : ((i as any).historyKey || (i as any).historyMonth ? 0 : undefined);
+                        : ((rawHistKey || explicitMonth) ? 0 : (allSpecBuckets.length > 0 ? totalSpecAvail : undefined));
                     const prev = returnTotalsByKey.get(k);
                     if (prev) {
                         prev.totalQty += Math.abs(i.quantity);
@@ -1682,11 +1753,20 @@ export const SlipManager: React.FC<{
                         returnTotalsByKey.set(k, { name: i.name, totalQty: Math.abs(i.quantity), avail });
                     }
                 });
-                const overReturns = Array.from(returnTotalsByKey.values()).filter(entry => entry.avail === undefined || entry.totalQty > entry.avail);
-                if (overReturns.length > 0) {
-                    const names = Array.from(new Set(overReturns.map(i => i.name))).join(', ');
+
+                const overKeyNames = Array.from(returnTotalsByKey.values())
+                    .filter(entry => entry.avail === undefined || entry.totalQty > entry.avail)
+                    .map(entry => entry.name);
+                const overSpecNames = Array.from(returnTotalsBySpec.values())
+                    .filter(entry => !entry.hasMatch || entry.totalQty > entry.totalAvail)
+                    .map(entry => entry.name);
+                const overNames = Array.from(new Set([...overKeyNames, ...overSpecNames]));
+
+                if (overNames.length > 0) {
+                    const names = overNames.join(', ');
                     if (!window.confirm(`${names} の返品数が納品実績を超えていますが、よろしいですか？`)) {
                         setIsSaving(false);
+                        savingLockRef.current = false;
                         return;
                     }
                 }
@@ -3073,14 +3153,23 @@ export const SlipManager: React.FC<{
                                                                     let liveAvail: number | undefined = undefined;
                                                                     let liveSourceNos: string[] | undefined = undefined;
                                                                     if (activeMode === 'return' && ((item as any).historyMonth || (item as any).historyKey)) {
+                                                                        const stripSpecial = (n: string) => (n || '').replace(/\s*※(特値|市内手配)/g, '').trim();
+                                                                        const baseName = stripSpecial(item.name);
                                                                         const rawHistKey = typeof (item as any).historyKey === 'string' ? (item as any).historyKey.replace(/__\d+$/, '') : '';
                                                                         const itemPrice = item.appliedPrice ?? 0;
-                                                                        const matched = siteHistoryItems.find(h =>
-                                                                            (rawHistKey && h.historyKey === rawHistKey) ||
-                                                                            ((item as any).historyMonth && h.name === item.name && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || '') && h.appliedPrice === itemPrice && h.historyMonth === (item as any).historyMonth)
-                                                                        ) || siteHistoryItems.find(h =>
-                                                                            h.name === item.name && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || '')
-                                                                        );
+                                                                        const explicitMonth = (item as any).historyMonth;
+                                                                        // historyMonth がある行は必ず同一月の納品枠のみを参照し、その月の残が0になった場合は別月の残を借りず 0 とする
+                                                                        const matched = explicitMonth
+                                                                            ? (siteHistoryItems.find(h =>
+                                                                                (rawHistKey && h.historyKey === rawHistKey) ||
+                                                                                (stripSpecial(h.name) === baseName && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || '') && h.appliedPrice === itemPrice && h.historyMonth === explicitMonth)
+                                                                              ) || siteHistoryItems.find(h =>
+                                                                                stripSpecial(h.name) === baseName && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || '') && h.historyMonth === explicitMonth
+                                                                              ))
+                                                                            : siteHistoryItems.find(h =>
+                                                                                (rawHistKey && h.historyKey === rawHistKey) ||
+                                                                                (stripSpecial(h.name) === baseName && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || ''))
+                                                                              );
                                                                         liveAvail = matched ? matched.availableQuantity : 0;
                                                                         liveSourceNos = matched?.sourceSlipNos;
                                                                     }
