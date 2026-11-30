@@ -193,16 +193,30 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
         return [name, model, dims, cat, extra].join('||');
     };
 
+    const isBetterKeeper = (candidate: Material, current: Material) => {
+        const candHasStock = (candidate.quantity || 0) > 0 ? 1 : 0;
+        const currHasStock = (current.quantity || 0) > 0 ? 1 : 0;
+        if (candHasStock !== currHasStock) return candHasStock > currHasStock;
+        if ((candidate.quantity || 0) !== (current.quantity || 0)) return (candidate.quantity || 0) > (current.quantity || 0);
+        return (candidate.updatedAt || 0) > (current.updatedAt || 0);
+    };
+
     existingSnap.docs.forEach(d => {
         const mat = { ...(d.data() as any), id: d.id } as Material;
         existingById.set(mat.id, mat);
         const k = makeKey(mat, true);
-        if (k && !existingByKey.has(k)) {
-            existingByKey.set(k, mat);
+        if (k) {
+            const prev = existingByKey.get(k);
+            if (!prev || isBetterKeeper(mat, prev)) {
+                existingByKey.set(k, mat);
+            }
         }
         const kNoCat = makeKey(mat, false);
-        if (kNoCat && !existingByNoCatKey.has(kNoCat)) {
-            existingByNoCatKey.set(kNoCat, mat);
+        if (kNoCat) {
+            const prevNoCat = existingByNoCatKey.get(kNoCat);
+            if (!prevNoCat || isBetterKeeper(mat, prevNoCat)) {
+                existingByNoCatKey.set(kNoCat, mat);
+            }
         }
     });
 
@@ -562,15 +576,13 @@ export const deduplicateMaterials = async (items: Material[]): Promise<number> =
     // 重複があるグループから「実在庫あり優先 → updatedAt最新優先」で残す1件を決め、削除対象ID→残存IDの対応を記録
     const idsToDelete: string[] = [];
     const deletedToKeeperMap = new Map<string, string>();
+    const keeperIdsSet = new Set<string>();
     const keeperStockUpdates: { id: string; updates: Partial<Material> }[] = [];
 
     for (const group of groups.values()) {
         if (group.length <= 1) continue;
         // 1. 実在庫(quantity > 0)がある行を最優先で残す（在庫0の直近インポート行で実在庫行が消えるのを防ぐ）
-        // 2. 同じ在庫有無なら updatedAt が新しい順
-        const byNewest = [...group].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-        const newestItem = byNewest[0];
-
+        // 2. 同じ在庫有無なら在庫数が多い順 → updatedAt が新しい順
         group.sort((a, b) => {
             const hasStockA = (a.quantity || 0) > 0 ? 1 : 0;
             const hasStockB = (b.quantity || 0) > 0 ? 1 : 0;
@@ -581,17 +593,18 @@ export const deduplicateMaterials = async (items: Material[]): Promise<number> =
 
         const keeper = group[0];
         const removed = group.slice(1);
+        keeperIdsSet.add(keeper.id);
 
-        // もし削除される新しい行に最新の価格が入っており、残す行が古い実在庫行だった場合は最新価格も引き継ぐ
-        const maxQty = Math.max(...group.map(g => g.quantity || 0));
+        // 複数行に実在庫(>0)がある場合は合算して実在庫が消えないようにする
+        const positiveStockItems = group.filter(g => (g.quantity || 0) > 0);
+        const totalPositiveStock = positiveStockItems.reduce((sum, g) => sum + (g.quantity || 0), 0);
+        const targetQty = positiveStockItems.length > 1
+            ? totalPositiveStock
+            : Math.max(...group.map(g => g.quantity || 0));
+
         const keeperUpdates: Partial<Material> = {};
-        if ((keeper.quantity || 0) < maxQty) {
-            keeperUpdates.quantity = maxQty;
-        }
-        if (newestItem.id !== keeper.id) {
-            if (newestItem.listPrice && newestItem.listPrice > 0) keeperUpdates.listPrice = newestItem.listPrice;
-            if (newestItem.sellingPrice && newestItem.sellingPrice > 0) keeperUpdates.sellingPrice = newestItem.sellingPrice;
-            if (newestItem.costPrice && newestItem.costPrice > 0) keeperUpdates.costPrice = newestItem.costPrice;
+        if ((keeper.quantity || 0) !== targetQty) {
+            keeperUpdates.quantity = targetQty;
         }
         if (Object.keys(keeperUpdates).length > 0) {
             keeperStockUpdates.push({ id: keeper.id, updates: keeperUpdates });
@@ -605,26 +618,86 @@ export const deduplicateMaterials = async (items: Material[]): Promise<number> =
 
     if (idsToDelete.length === 0) return 0;
 
-    // 削除される資材IDを参照していた顧客別単価ルール(pricingRules.materialId)を残存IDへ引き継ぐ
+    // 削除される資材IDおよび残存資材IDを参照していた顧客別単価ルールを検査：
+    // (1) updatedAt は元の値を維持する（Date.now()で上書きすると古いルールが新しいルールに逆転勝利するため）
+    // (2) 残存側と削除側の両方に同一顧客・同一現場のルールがある場合は、updatedAt が新しい方を残して古い重複ルールを削除する
     const rulesSnap = await getDocs(collection(db, COLLECTIONS.RULES));
-    const ruleRelinks: { ruleId: string; newMaterialId: string }[] = [];
+    const affectedRulesByKey = new Map<string, { docId: string; data: PricingRule; targetKeeperId: string }[]>();
+
     rulesSnap.docs.forEach(d => {
         const rData = d.data() as PricingRule;
-        if (rData.materialId && deletedToKeeperMap.has(rData.materialId)) {
+        const matId = rData.materialId || '';
+        if (!matId) return;
+        const targetKeeperId = deletedToKeeperMap.get(matId) || (keeperIdsSet.has(matId) ? matId : '');
+        if (!targetKeeperId) return;
+
+        const custKey = normalizeForSearch(rData.customerName || '');
+        const siteKey = normalizeForSearch(rData.siteName || '');
+        const groupKey = `${targetKeeperId}||${custKey}||${siteKey}`;
+        if (!affectedRulesByKey.has(groupKey)) affectedRulesByKey.set(groupKey, []);
+        affectedRulesByKey.get(groupKey)!.push({ docId: d.id, data: rData, targetKeeperId });
+    });
+
+    const ruleRelinks: { ruleId: string; newMaterialId: string }[] = [];
+    const ruleIdsToDelete: string[] = [];
+
+    affectedRulesByKey.forEach(ruleList => {
+        // updatedAt の新しい順にソート
+        ruleList.sort((a, b) => ((b.data as any).updatedAt || 0) - ((a.data as any).updatedAt || 0));
+        const winner = ruleList[0];
+        if (winner.data.materialId !== winner.targetKeeperId) {
             ruleRelinks.push({
-                ruleId: d.id,
-                newMaterialId: deletedToKeeperMap.get(rData.materialId)!
+                ruleId: winner.docId,
+                newMaterialId: winner.targetKeeperId
             });
+        }
+        // 同一顧客・現場・残存資材に重なる古い方のルールは削除して古い単価への逆転を防ぐ
+        ruleList.slice(1).forEach(loser => {
+            if (deletedToKeeperMap.has(loser.data.materialId || '') || loser.data.materialId === loser.targetKeeperId) {
+                ruleIdsToDelete.push(loser.docId);
+            }
+        });
+    });
+
+    // 発注書(po_slips)の明細が削除対象の資材IDを参照している場合も残存IDへ付け替え、入荷完了処理時のNOT_FOUNDエラーを防ぐ
+    const poSnap = await getDocs(collection(db, COLLECTIONS.PURCHASE_ORDERS));
+    const poUpdates: { poId: string; items: any[] }[] = [];
+    poSnap.docs.forEach(d => {
+        const poData = d.data() as any;
+        if (!Array.isArray(poData.items)) return;
+        let changed = false;
+        const nextItems = poData.items.map((it: any) => {
+            const newId = it.id && deletedToKeeperMap.get(it.id);
+            const newMatId = it.materialId && deletedToKeeperMap.get(it.materialId);
+            if (newId || newMatId) {
+                changed = true;
+                return {
+                    ...it,
+                    ...(newId ? { id: newId } : {}),
+                    ...(newMatId ? { materialId: newMatId } : {})
+                };
+            }
+            return it;
+        });
+        if (changed) {
+            poUpdates.push({ poId: d.id, items: nextItems });
         }
     });
 
     // バッチ操作を組み立てて500件未満ずつコミット
     const ops: ((batch: any) => void)[] = [];
     keeperStockUpdates.forEach(u => {
-        ops.push(b => b.update(doc(db, COLLECTIONS.MATERIALS, u.id), { ...u.updates, updatedAt: Date.now() }));
+        ops.push(b => b.update(doc(db, COLLECTIONS.MATERIALS, u.id), { ...u.updates }));
     });
     ruleRelinks.forEach(rl => {
-        ops.push(b => b.update(doc(db, COLLECTIONS.RULES, rl.ruleId), { materialId: rl.newMaterialId, updatedAt: Date.now() }));
+        // updatedAt は変更せず materialId のみ付け替える
+        ops.push(b => b.update(doc(db, COLLECTIONS.RULES, rl.ruleId), { materialId: rl.newMaterialId }));
+    });
+    ruleIdsToDelete.forEach(rId => {
+        ops.push(b => b.delete(doc(db, COLLECTIONS.RULES, rId)));
+    });
+    poUpdates.forEach(pu => {
+        ops.push(b => b.update(doc(db, COLLECTIONS.PURCHASE_ORDERS, pu.poId), { items: pu.items }));
     });
     idsToDelete.forEach(id => {
         ops.push(b => b.delete(doc(db, COLLECTIONS.MATERIALS, id)));

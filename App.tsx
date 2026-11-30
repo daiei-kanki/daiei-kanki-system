@@ -930,7 +930,7 @@ const App: React.FC = () => {
                                         if (!groups.has(key)) groups.set(key, []);
                                         groups.get(key)!.push(item);
                                     }
-                                    const toDeletePairs: { removed: MaterialItem; keeper: MaterialItem }[] = [];
+                                    const toDeletePairs: { removed: MaterialItem; keeper: MaterialItem; mergedStock: number }[] = [];
                                     groups.forEach(group => {
                                         if (group.length <= 1) return;
                                         const sorted = [...group].sort((a, b) => {
@@ -941,8 +941,12 @@ const App: React.FC = () => {
                                             return (b.updatedAt || 0) - (a.updatedAt || 0);
                                         });
                                         const keeper = sorted[0];
+                                        const posItems = sorted.filter(g => (g.quantity || 0) > 0);
+                                        const mergedStock = posItems.length > 1
+                                            ? posItems.reduce((s, g) => s + (g.quantity || 0), 0)
+                                            : Math.max(...sorted.map(g => g.quantity || 0));
                                         sorted.slice(1).forEach(removed => {
-                                            toDeletePairs.push({ removed, keeper });
+                                            toDeletePairs.push({ removed, keeper, mergedStock });
                                         });
                                     });
 
@@ -952,9 +956,11 @@ const App: React.FC = () => {
                                         return alert('重複している資材は見つかりませんでした。');
                                     }
 
-                                    // ---- 削除対象のプレビュー表示（在庫差を明示） ----
-                                    const preview = toDeletePairs.slice(0, 20).map(({ removed: i, keeper }) =>
-                                        `・${i.name} [${i.model || ''}] ${i.dimensions || ''} (削除側在庫:${i.quantity || 0} → 残存側在庫:${Math.max(keeper.quantity || 0, i.quantity || 0)})`
+                                    // ---- 削除対象のプレビュー表示（在庫差・合算後在庫を明示） ----
+                                    const preview = toDeletePairs.slice(0, 20).map(({ removed: i, keeper, mergedStock }) =>
+                                        (i.quantity || 0) > 0 && (keeper.quantity || 0) > 0
+                                            ? `・${i.name} [${i.model || ''}] ${i.dimensions || ''} (削除側在庫:${i.quantity || 0} + 残存側在庫:${keeper.quantity || 0} → 合算後在庫:${mergedStock})`
+                                            : `・${i.name} [${i.model || ''}] ${i.dimensions || ''} (削除側在庫:${i.quantity || 0} → 残存側在庫:${mergedStock})`
                                     ).join('\n');
                                     const moreCount = toDelete.length > 20 ? `\n… 他 ${toDelete.length - 20} 件` : '';
 
