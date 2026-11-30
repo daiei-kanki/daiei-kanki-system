@@ -1,22 +1,24 @@
 
 import { MaterialItem, PricingRule } from '../types';
 
-// 高速化のためのキャッシュ
+// 高速化のためのキャッシュと共有インスタンス（毎回のIntl生成・正規表現分割によるメインスレッド停止を防止）
 const normalizationCache = new Map<string, string>();
 const strictNormalizationCache = new Map<string, string>();
+const naturalChunksCache = new Map<string, (string | number)[]>();
+const sharedCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const sharedJSTFormatter = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+});
 
 /**
  * 日本時間(JST = UTC+9)の「YYYY-MM-DD」形式の日付文字列を取得します。
  * toISOString().slice(0, 10) が深夜〜朝9時前(JST)に前日(UTC)になるバグを解消します。
  */
 export const getTodayJSTString = (d: Date = new Date()): string => {
-    const formatter = new Intl.DateTimeFormat('ja-JP', {
-        timeZone: 'Asia/Tokyo',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-    });
-    const parts = formatter.formatToParts(d);
+    const parts = sharedJSTFormatter.formatToParts(d);
     const year = parts.find(p => p.type === 'year')?.value || '2026';
     const month = parts.find(p => p.type === 'month')?.value || '01';
     const day = parts.find(p => p.type === 'day')?.value || '01';
@@ -27,28 +29,35 @@ export const getTodayJSTMonthString = (d: Date = new Date()): string => {
     return getTodayJSTString(d).slice(0, 7);
 };
 
+const extractNaturalChunks = (s: string): (string | number)[] => {
+    let cached = naturalChunksCache.get(s);
+    if (cached !== undefined) return cached;
+    const normalized = s.replace(/[０-９]/g, (m) => String.fromCharCode(m.charCodeAt(0) - 0xfee0))
+                        .replace(/[×*xＸ]/g, ' x ');
+    const rawChunks = normalized.match(/(\d+|\D+)/g) || [];
+    cached = rawChunks.map(chunk => {
+        const code = chunk.charCodeAt(0);
+        if (code >= 48 && code <= 57) {
+            return parseInt(chunk, 10);
+        }
+        return chunk.toLowerCase();
+    });
+    if (naturalChunksCache.size > 30000) naturalChunksCache.clear();
+    naturalChunksCache.set(s, cached);
+    return cached;
+};
+
 /**
  * Natural comparison function that handles numbers within strings correctly.
  * Useful for sorting sizes like 15, 20, 25, 100, etc.
  */
 export const naturalCompare = (a: string, b: string): number => {
-    const extract = (s: string) => {
-        // Normalize text: replace full-width characters and separate numbers from text
-        const normalized = s.replace(/[０-９]/g, (m) => String.fromCharCode(m.charCodeAt(0) - 0xfee0))
-                            .replace(/[×*xＸ]/g, ' x ');
-        
-        // Match numbers and non-number chunks
-        const chunks = normalized.match(/(\d+|\D+)/g) || [];
-        return chunks.map(chunk => {
-            const num = parseInt(chunk, 10);
-            return isNaN(num) ? chunk.toLowerCase() : num;
-        });
-    };
+    if (a === b) return 0;
+    const chunksA = extractNaturalChunks(a);
+    const chunksB = extractNaturalChunks(b);
+    const len = Math.max(chunksA.length, chunksB.length);
 
-    const chunksA = extract(a);
-    const chunksB = extract(b);
-
-    for (let i = 0; i < Math.max(chunksA.length, chunksB.length); i++) {
+    for (let i = 0; i < len; i++) {
         const valA = chunksA[i];
         const valB = chunksB[i];
 
@@ -58,8 +67,10 @@ export const naturalCompare = (a: string, b: string): number => {
         if (typeof valA === 'number' && typeof valB === 'number') {
             if (valA !== valB) return valA - valB;
         } else if (typeof valA === 'string' && typeof valB === 'string') {
-            const cmp = valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
-            if (cmp !== 0) return cmp;
+            if (valA !== valB) {
+                const cmp = sharedCollator.compare(valA, valB);
+                if (cmp !== 0) return cmp;
+            }
         } else {
             // Numbers come before strings
             return typeof valA === 'number' ? -1 : 1;
@@ -341,11 +352,12 @@ export const filterAndSortItems = (items: MaterialItem[], searchTerms: string): 
 
     const terms = searchTerms.split(/\s+/).map(t => normalizeForSearch(t)).filter(t => t.length > 0);
 
-    const scored: Array<{ item: MaterialItem; score: number }> = [];
+    const scored: Array<{ item: MaterialItem; score: number; sortKey: string }> = [];
     for (const item of items) {
         const score = itemRelevanceScore(item, terms);
         if (score !== null) {
-            scored.push({ item, score });
+            const sortKey = `${normalizeForSearch(item.name)} ${normalizeForSearch(item.model || '')} ${normalizeForSearch(item.dimensions || '')}`;
+            scored.push({ item, score, sortKey });
         }
     }
 
@@ -353,10 +365,8 @@ export const filterAndSortItems = (items: MaterialItem[], searchTerms: string): 
         // Higher relevance score first
         if (b.score !== a.score) return b.score - a.score;
 
-        // Tie-break: natural sort by name + model + dimensions
-        const aFull = `${normalizeForSearch(a.item.name)} ${normalizeForSearch(a.item.model || '')} ${normalizeForSearch(a.item.dimensions || '')}`;
-        const bFull = `${normalizeForSearch(b.item.name)} ${normalizeForSearch(b.item.model || '')} ${normalizeForSearch(b.item.dimensions || '')}`;
-        return naturalCompare(aFull, bFull);
+        // Tie-break: natural sort by precomputed sortKey
+        return naturalCompare(a.sortKey, b.sortKey);
     });
 
     return scored.map(s => s.item);

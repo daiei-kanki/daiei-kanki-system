@@ -12,6 +12,57 @@ interface MaterialQuickSearchProps {
     onClose: () => void;
 }
 
+const QuickSearchItemRow = React.memo(({
+    item,
+    appliedPrice,
+    hasActiveCustomer,
+    onSelect
+}: {
+    item: MaterialItem;
+    appliedPrice: number;
+    hasActiveCustomer: boolean;
+    onSelect: (item: MaterialItem) => void;
+}) => {
+    const priceRate = item.listPrice > 0 ? (appliedPrice / item.listPrice) * 100 : 0;
+    return (
+        <button
+            onClick={() => onSelect(item)}
+            className="w-full text-left p-3 sm:p-4 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 rounded-2xl transition-all group"
+        >
+            <div className="flex justify-between items-start gap-3">
+                <div className="flex-1 min-w-0">
+                    <h4 className="font-black text-slate-900 text-sm sm:text-base truncate group-hover:text-indigo-700">{item.name}</h4>
+                    <div className="flex flex-wrap items-center gap-2 mt-1.5">
+                        <span className="text-[9px] sm:text-[10px] font-black text-slate-400 uppercase tracking-widest">{item.category}</span>
+                        {item.manufacturer && <span className="text-[9px] sm:text-[10px] text-slate-500 font-bold">{item.manufacturer}</span>}
+                        {item.location && (
+                            <div className="flex items-center gap-0.5 px-1.5 py-0.5 bg-indigo-50 text-indigo-600 rounded text-[9px] font-black border border-indigo-100">
+                                <MapPin size={8} />
+                                {item.location}
+                            </div>
+                        )}
+                    </div>
+                    {(item.model || item.dimensions || item.size) && (
+                        <p className="text-[10px] sm:text-xs text-slate-500 font-mono mt-1">
+                            {[item.model, item.dimensions, item.size ? `規格: ${item.size}` : ''].filter(Boolean).join(' / ')}
+                        </p>
+                    )}
+                </div>
+                <div className="text-right shrink-0">
+                    <div className="text-base sm:text-lg font-black text-indigo-700 font-mono">¥{appliedPrice.toLocaleString()}</div>
+                    {hasActiveCustomer && priceRate > 0 && priceRate < 100 && (
+                        <div className="text-[9px] sm:text-[10px] text-emerald-600 font-bold">掛率: {priceRate.toFixed(1)}%</div>
+                    )}
+                    <div className="flex items-center gap-1 mt-1 justify-end">
+                        <Package size={10} className="text-slate-400" />
+                        <span className="text-[10px] sm:text-xs font-bold text-slate-600">在庫: {(item.quantity || 0).toLocaleString()} {item.unit}</span>
+                    </div>
+                </div>
+            </div>
+        </button>
+    );
+});
+
 export const MaterialQuickSearch: React.FC<MaterialQuickSearchProps> = ({
     items,
     customers,
@@ -33,6 +84,10 @@ export const MaterialQuickSearch: React.FC<MaterialQuickSearchProps> = ({
     const filteredItems = useMemo(() => {
         return allMatchedItems.slice(0, displayLimit);
     }, [allMatchedItems, displayLimit]);
+
+    const handleSelectItem = React.useCallback((item: MaterialItem) => {
+        setSelectedItem(item);
+    }, []);
 
     return (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md z-[200] flex items-center justify-center p-4">
@@ -96,49 +151,15 @@ export const MaterialQuickSearch: React.FC<MaterialQuickSearchProps> = ({
                             </p>
                         </div>
                     ) : (
-                        filteredItems.map((item) => {
-                            const appliedPrice = getAppliedPrice(item, activeCustomer, activeSite, pricingRules);
-                            const priceRate = item.listPrice > 0 ? (appliedPrice / item.listPrice) * 100 : 0;
-
-                            return (
-                                <button
-                                    key={item.id}
-                                    onClick={() => setSelectedItem(item)}
-                                    className="w-full text-left p-3 sm:p-4 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 rounded-2xl transition-all group"
-                                >
-                                    <div className="flex justify-between items-start gap-3">
-                                        <div className="flex-1 min-w-0">
-                                            <h4 className="font-black text-slate-900 text-sm sm:text-base truncate group-hover:text-indigo-700">{item.name}</h4>
-                                            <div className="flex flex-wrap items-center gap-2 mt-1.5">
-                                                <span className="text-[9px] sm:text-[10px] font-black text-slate-400 uppercase tracking-widest">{item.category}</span>
-                                                {item.manufacturer && <span className="text-[9px] sm:text-[10px] text-slate-500 font-bold">{item.manufacturer}</span>}
-                                                {item.location && (
-                                                    <div className="flex items-center gap-0.5 px-1.5 py-0.5 bg-indigo-50 text-indigo-600 rounded text-[9px] font-black border border-indigo-100">
-                                                        <MapPin size={8} />
-                                                        {item.location}
-                                                    </div>
-                                                )}
-                                            </div>
-                                            {(item.model || item.dimensions || item.size) && (
-                                                <p className="text-[10px] sm:text-xs text-slate-500 font-mono mt-1">
-                                                    {[item.model, item.dimensions, item.size ? `規格: ${item.size}` : ''].filter(Boolean).join(' / ')}
-                                                </p>
-                                            )}
-                                        </div>
-                                        <div className="text-right shrink-0">
-                                            <div className="text-base sm:text-lg font-black text-indigo-700 font-mono">¥{appliedPrice.toLocaleString()}</div>
-                                            {activeCustomer && priceRate > 0 && priceRate < 100 && (
-                                                <div className="text-[9px] sm:text-[10px] text-emerald-600 font-bold">掛率: {priceRate.toFixed(1)}%</div>
-                                            )}
-                                            <div className="flex items-center gap-1 mt-1 justify-end">
-                                                <Package size={10} className="text-slate-400" />
-                                                <span className="text-[10px] sm:text-xs font-bold text-slate-600">在庫: {(item.quantity || 0).toLocaleString()} {item.unit}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </button>
-                            );
-                        })
+                        filteredItems.map((item) => (
+                            <QuickSearchItemRow
+                                key={item.id}
+                                item={item}
+                                appliedPrice={activeCustomer ? getAppliedPrice(item, activeCustomer, activeSite, pricingRules) : (item.sellingPrice || 0)}
+                                hasActiveCustomer={!!activeCustomer}
+                                onSelect={handleSelectItem}
+                            />
+                        ))
                     )}
                     {allMatchedItems.length > filteredItems.length && (
                         <div className="pt-2 pb-4 text-center">
