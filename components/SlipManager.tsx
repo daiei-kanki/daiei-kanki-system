@@ -1120,6 +1120,9 @@ export const SlipManager: React.FC<{
     const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const savingLockRef = useRef(false);
+    const lastCoverLocalEditRef = useRef<number>(0);
+    const latestCoverInputRef = useRef<Record<string, { prev?: number; pay?: number }>>({});
+    const [coverSyncTick, setCoverSyncTick] = useState(0);
     const [isAnalyzingReturn, setIsAnalyzingReturn] = useState(false);
     const [returnAmbiguityResults, setReturnAmbiguityResults] = useState<any[]>([]);
     const [selectedSuggestions, setSelectedSuggestions] = useState<Map<string, any>>(new Map());
@@ -1132,30 +1135,43 @@ export const SlipManager: React.FC<{
 
     // Firestore上のcover伝票が別画面等で更新された場合、開いているプレビューの金額をリアルタイム同期
     useEffect(() => {
+        const elapsed = Date.now() - lastCoverLocalEditRef.current;
+        if (elapsed < 1500) {
+            const timer = setTimeout(() => setCoverSyncTick(t => t + 1), 1550 - elapsed);
+            return () => clearTimeout(timer);
+        }
         setRawPrintingSlips(prev => {
             if (prev.length === 0) return prev;
             let changed = false;
             const next = prev.map(pSlip => {
-                if (pSlip.type !== 'cover' || !pSlip.id || pSlip.id.startsWith('site-cover-')) return pSlip;
-                const live = slips.find(s => s.id === pSlip.id || (s.type === 'cover' && ((pSlip.customerId && s.customerId === pSlip.customerId) || s.customerName === pSlip.customerName || normalizeForSearch(s.customerName || '') === normalizeForSearch(pSlip.customerName || '')) && s.constructionName === '全現場一括集計' && s.slipNumber === pSlip.slipNumber));
+                if (pSlip.type !== 'cover' || !pSlip.id || pSlip.id.startsWith('site-cover-') || (pSlip as any)._isImportedSnapshot) return pSlip;
+                const live = slips.find(s => s.id === pSlip.id) || slips.find(s => s.type === 'cover' && ((pSlip.customerId && s.customerId === pSlip.customerId) || s.customerName === pSlip.customerName || normalizeForSearch(s.customerName || '') === normalizeForSearch(pSlip.customerName || '')) && s.constructionName === '全現場一括集計' && s.slipNumber === pSlip.slipNumber);
                 if (!live) return pSlip;
                 const livePrev = live.previousBillingAmount || 0;
                 const livePay = live.paymentReceived || 0;
-                const liveSales = pSlip.totalAmount || 0;
-                const liveTax = Math.round(liveSales * 0.1);
+                const liveSales = live.totalAmount ?? pSlip.totalAmount ?? 0;
+                const liveTax = live.taxAmount ?? Math.round(liveSales * 0.1);
                 const liveCf = livePrev - livePay;
                 const liveGrand = liveCf + liveSales + liveTax;
+                const liveSites = live.siteSummaries || pSlip.siteSummaries;
+                const sitesChanged = JSON.stringify(pSlip.siteSummaries || []) !== JSON.stringify(liveSites || []);
                 if (
                     pSlip.id !== live.id ||
                     (pSlip.previousBillingAmount || 0) !== livePrev ||
                     (pSlip.paymentReceived || 0) !== livePay ||
+                    (pSlip.totalAmount || 0) !== liveSales ||
+                    (pSlip.taxAmount || 0) !== liveTax ||
                     (pSlip.carriedForwardAmount || 0) !== liveCf ||
-                    (pSlip.grandTotal || 0) !== liveGrand
+                    (pSlip.grandTotal || 0) !== liveGrand ||
+                    sitesChanged
                 ) {
                     changed = true;
                     return {
                         ...pSlip,
                         id: live.id,
+                        totalAmount: liveSales,
+                        taxAmount: liveTax,
+                        ...(liveSites ? { siteSummaries: liveSites } : {}),
                         previousBillingAmount: livePrev,
                         paymentReceived: livePay,
                         carriedForwardAmount: liveCf,
@@ -1166,7 +1182,7 @@ export const SlipManager: React.FC<{
             });
             return changed ? next : prev;
         });
-    }, [slips]);
+    }, [slips, coverSyncTick]);
 
     useEffect(() => {
         if (cart.length === 0 || editingSlipId) return;
@@ -2305,7 +2321,11 @@ export const SlipManager: React.FC<{
                     return;
                 }
                 setForceDisplayPrice(false);
-                setPrintingSlips(pages);
+                setPrintingSlips(pages.map((pg, pIdx) => ({
+                    ...pg,
+                    id: pg.id || `imported-${pg.type}-${pIdx}`,
+                    _isImportedSnapshot: true
+                } as Slip)));
             } catch (err) {
                 alert('控えファイルの読み込みに失敗しました。JSON形式を確認してください。');
             }
@@ -2681,18 +2701,28 @@ export const SlipManager: React.FC<{
 
                                                         const next = { ...s, ...updates, ...(nextItems ? { items: nextItems } : {}) };
                                                         if (s.type === 'cover') {
+                                                            const liveCover = !(s as any)._isImportedSnapshot
+                                                                ? (slips.find(lc => lc.id === baseId) || slips.find(lc => lc.type === 'cover' && ((s.customerId && lc.customerId === s.customerId) || lc.customerName === s.customerName || normalizeForSearch(lc.customerName || '') === normalizeForSearch(s.customerName || '')) && lc.constructionName === '全現場一括集計' && lc.slipNumber === s.slipNumber))
+                                                                : undefined;
                                                             const p = next.previousBillingAmount || 0;
                                                             const r = next.paymentReceived || 0;
                                                             const cf = p - r;
-                                                            const sales = next.totalAmount || 0;
-                                                            const tax = Math.round(sales * 0.1);
+                                                            const sales = liveCover?.totalAmount ?? next.totalAmount ?? 0;
+                                                            const tax = liveCover?.taxAmount ?? Math.round(sales * 0.1);
+                                                            next.totalAmount = sales;
+                                                            next.taxAmount = tax;
+                                                            if (liveCover?.siteSummaries) {
+                                                                next.siteSummaries = liveCover.siteSummaries;
+                                                            }
                                                             next.carriedForwardAmount = cf;
                                                             next.grandTotal = cf + sales + tax;
                                                         }
                                                         return next;
                                                     }));
 
-                                                    const isVirtualInvoiceDoc = baseId ? (baseId.startsWith('delivery-') || baseId.startsWith('invoice-') || baseId.startsWith('site-cover-')) : false;
+                                                    if ((slip as any)._isImportedSnapshot) return;
+
+                                                    const isVirtualInvoiceDoc = baseId ? (baseId.startsWith('delivery-') || baseId.startsWith('invoice-') || baseId.startsWith('site-cover-') || baseId.startsWith('imported-')) : false;
                                                     if (baseId && baseId.length > 5 && !isVirtualInvoiceDoc) {
                                                         let dbUpdates: Partial<Slip> = { ...updates };
                                                         if (slip.type !== 'cover' && (updates.date !== undefined || updates.orderDate !== undefined)) {
@@ -2712,11 +2742,18 @@ export const SlipManager: React.FC<{
                                                             }
                                                         }
                                                         if (slip.type === 'cover') {
+                                                            lastCoverLocalEditRef.current = Date.now();
                                                             const rawCover = rawPrintingSlips.find(s => s.type === 'cover' && (s.id === baseId || s.slipNumber === slip.slipNumber));
-                                                            const latestCover = slips.find(s => s.id === baseId || (s.type === 'cover' && ((slip.customerId && s.customerId === slip.customerId) || s.customerName === slip.customerName || normalizeForSearch(s.customerName || '') === normalizeForSearch(slip.customerName || '')) && s.constructionName === '全現場一括集計' && s.slipNumber === slip.slipNumber));
+                                                            const latestCover = slips.find(s => s.id === baseId) || slips.find(s => s.type === 'cover' && ((slip.customerId && s.customerId === slip.customerId) || s.customerName === slip.customerName || normalizeForSearch(s.customerName || '') === normalizeForSearch(slip.customerName || '')) && s.constructionName === '全現場一括集計' && s.slipNumber === slip.slipNumber);
                                                             const baseCover = latestCover || rawCover || slip;
-                                                            const p = (updates.previousBillingAmount !== undefined) ? updates.previousBillingAmount : (baseCover.previousBillingAmount || 0);
-                                                            const r = (updates.paymentReceived !== undefined) ? updates.paymentReceived : (baseCover.paymentReceived || 0);
+                                                            const prevTracked = latestCoverInputRef.current[baseId] || {};
+                                                            const p = (updates.previousBillingAmount !== undefined)
+                                                                ? updates.previousBillingAmount
+                                                                : (prevTracked.prev !== undefined ? prevTracked.prev : (baseCover.previousBillingAmount || 0));
+                                                            const r = (updates.paymentReceived !== undefined)
+                                                                ? updates.paymentReceived
+                                                                : (prevTracked.pay !== undefined ? prevTracked.pay : (baseCover.paymentReceived || 0));
+                                                            latestCoverInputRef.current[baseId] = { prev: p, pay: r };
                                                             const cf = p - r;
                                                             const sales = baseCover.totalAmount ?? slip.totalAmount ?? 0;
                                                             const tax = baseCover.taxAmount ?? Math.round(sales * 0.1);
@@ -2731,7 +2768,7 @@ export const SlipManager: React.FC<{
                                                                 carriedForwardAmount: cf,
                                                                 grandTotal: cf + sales + tax
                                                             };
-                                                            const { coverPageNum: _cp, coverTotalPages: _ct, ...cleanBaseCover } = baseCover as any;
+                                                            const { coverPageNum: _cp, coverTotalPages: _ct, _isImportedSnapshot: _imp, ...cleanBaseCover } = baseCover as any;
                                                             storage.setSlipWithId(baseId, {
                                                                 ...cleanBaseCover,
                                                                 id: baseId,
