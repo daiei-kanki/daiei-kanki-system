@@ -364,7 +364,7 @@ export const updateCustomer = async (id: string, c: Partial<Customer>) => {
 export const deleteCustomer = (id: string) => deleteDoc(doc(db, COLLECTIONS.CUSTOMERS, id));
 
 export const addPricingRule = async (r: Omit<PricingRule, 'id'>) => {
-    if ((r.method === 'fixed_price' && r.value <= 0) || (r.method === 'percent_of_list' && r.value <= 0) || (r.method === 'markup_on_cost' && r.value <= -100)) {
+    if (!Number.isFinite(r.value) || (r.method === 'fixed_price' && r.value <= 0) || (r.method === 'percent_of_list' && r.value <= 0) || (r.method === 'markup_on_cost' && r.value <= -100)) {
         throw new Error('INVALID_PRICING_RULE_VALUE');
     }
     // 同一顧客・同一現場・同一資材(または同一分類・型式・寸法)の既存ルールを検索し、重複追加ではなく上書き更新(upsert)する

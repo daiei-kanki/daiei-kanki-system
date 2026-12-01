@@ -203,7 +203,7 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
         if (isNaN(rate)) return alert("有効な数値を入力してください");
 
         if (activeCustomer) {
-            const targetMethod = calcType === 'fixed' ? 'fixed_price' : (calcType === 'cost_markup' || calcType === 'cost_rate' ? 'markup_on_cost' : 'percent_of_list');
+            const targetMethod: PricingRule['method'] = calcType === 'fixed' ? 'fixed_price' : (calcType === 'cost_markup' || calcType === 'cost_rate' ? 'markup_on_cost' : 'percent_of_list');
             if (targetMethod === 'fixed_price' && rate <= 0) {
                 return alert('エラー: 単価ルール（固定単価）に0円以下の金額は保存できません。');
             }
@@ -214,23 +214,33 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
                 return alert('エラー: 単価ルールが0円以下になる掛け率は保存できません。');
             }
             const targetItems = items.filter(i => selectedIds.has(i.id));
-            const producesZeroOrNeg = targetItems.some(item => {
-                if (targetMethod === 'percent_of_list' && item.listPrice > 0) {
-                    return Math.round(item.listPrice * (rate / 100)) <= 0;
+            const blockedReasons: string[] = [];
+            targetItems.forEach(item => {
+                const spec = [item.model, item.dimensions].filter(Boolean).join(' ');
+                const label = `${item.name}${spec ? ` (${spec})` : ''}`;
+                if (targetMethod === 'percent_of_list') {
+                    if (!item.listPrice || item.listPrice <= 0) {
+                        blockedReasons.push(`・${label}: 定価が0円以下のため定価掛け率を適用不可`);
+                    } else if (Math.round(item.listPrice * (rate / 100)) <= 0) {
+                        blockedReasons.push(`・${label}: 計算結果が0円以下（定価 ¥${item.listPrice.toLocaleString()} × ${rate}%）`);
+                    }
+                } else if (targetMethod === 'markup_on_cost') {
+                    if (!item.costPrice || item.costPrice <= 0) {
+                        blockedReasons.push(`・${label}: 仕入原価が0円以下のため原価加算率を適用不可`);
+                    } else if (Math.round(item.costPrice * (1 + (rate / 100))) <= 0) {
+                        blockedReasons.push(`・${label}: 計算結果が0円以下（仕入 ¥${item.costPrice.toLocaleString()}）`);
+                    }
                 }
-                if (targetMethod === 'markup_on_cost' && item.costPrice > 0) {
-                    return Math.round(item.costPrice * (1 + (rate / 100))) <= 0;
-                }
-                return false;
             });
-            if (producesZeroOrNeg) {
-                return alert('エラー: 適用単価が0円以下になる単価ルールは保存できません。');
+            if (blockedReasons.length > 0) {
+                const detail = blockedReasons.slice(0, 15).join('\n') + (blockedReasons.length > 15 ? `\n…他 ${blockedReasons.length - 15} 件` : '');
+                return alert(`エラー: 適用単価が0円以下または計算不能になる資材が ${blockedReasons.length} 件含まれているため保存を中止しました（既存の単価ルールは変更されていません）。\n該当資材のチェックを外してから再実行してください。\n\n${detail}`);
             }
-            if (!window.confirm(`【確認】選択した${selectedIds.size}件を、${activeCustomer}の個別単価ルールとして保存しますか？`)) return;
+            if (!window.confirm(`【確認】選択した${targetItems.length}件を、${activeCustomer}の個別単価ルールとして保存しますか？`)) return;
             setIsProcessing(true);
             try {
                 const matchedCust = customers.find(c => c.name === activeCustomer);
-                const newRules: Omit<PricingRule, 'id'>[] = items.filter(i => selectedIds.has(i.id)).map(item => ({
+                const newRules: Omit<PricingRule, 'id'>[] = targetItems.map(item => ({
                     ...(matchedCust?.id ? { customerId: matchedCust.id } : {}),
                     customerName: activeCustomer,
                     siteName: activeSite || '',
@@ -239,7 +249,7 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
                     dimensions: item.dimensions || '',
                     materialId: item.id,
                     materialName: item.name,
-                    method: calcType === 'fixed' ? 'fixed_price' : (calcType === 'cost_markup' || calcType === 'cost_rate' ? 'markup_on_cost' : 'percent_of_list'),
+                    method: targetMethod,
                     value: rate
                 }));
                 await Promise.all(newRules.map(r => storage.addPricingRule(r)));
