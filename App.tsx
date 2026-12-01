@@ -956,8 +956,10 @@ const App: React.FC = () => {
                                         const model = (item.model || '').trim();
                                         const dims  = (item.dimensions || '').trim();
                                         const cat   = (item.category   || '').trim();
+                                        const mfg   = (item.manufacturer || '').trim();
+                                        const size  = ((item as any).size || '').trim();
                                         if (!name || (!model && !dims)) continue;
-                                        const key = [name, model, dims, cat].join('||');
+                                        const key = [name, model, dims, cat, mfg, size].join('||');
                                         if (!groups.has(key)) groups.set(key, []);
                                         groups.get(key)!.push(item);
                                     }

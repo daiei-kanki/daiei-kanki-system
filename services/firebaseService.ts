@@ -80,8 +80,11 @@ export const addMaterial = async (m: Omit<Material, 'id' | 'updatedAt'>) => {
     const normName = normalizeForSearch(data.name || '');
     const normModel = normalizeForSearch(data.model || '');
     const normDims = normalizeForSearch(data.dimensions || '');
+    const normMfg = normalizeForSearch(data.manufacturer || '');
+    const normSize = normalizeForSearch((data as any).size || '');
 
-    // 重複チェック: 表記ゆれ（×↔x、全角半角、スペース有無）を吸収した上で分類・品名・型式・寸法が全て一致するものを探す
+    // 重複チェック: 表記ゆれ（×↔x、全角半角、スペース有無）を吸収した上で分類・品名・型式・寸法・メーカー・規格が全て一致するものを探す
+    // ※田中さん決定(2026-12-01): メーカーが異なる品は定価・仕入・売価も異なるため別資材として扱う
     const q = query(
         collection(db, COLLECTIONS.MATERIALS),
         where('category', '==', data.category)
@@ -93,7 +96,9 @@ export const addMaterial = async (m: Omit<Material, 'id' | 'updatedAt'>) => {
             normalizeForSearch(ex.category || '') === normCat &&
             normalizeForSearch(ex.name || '') === normName &&
             normalizeForSearch(ex.model || '') === normModel &&
-            normalizeForSearch(ex.dimensions || '') === normDims
+            normalizeForSearch(ex.dimensions || '') === normDims &&
+            normalizeForSearch(ex.manufacturer || '') === normMfg &&
+            normalizeForSearch((ex as any).size || '') === normSize
         );
     });
     if (isDuplicate) {
@@ -178,20 +183,19 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
     const existingByKey = new Map<string, Material>();
     const existingByNoCatKey = new Map<string, Material>();
 
+    // 田中さん決定(2026-12-01): メーカー・規格が異なる品は別資材として扱うため、全資材で品名・型式・寸法・メーカー・規格（＋分類）を突合キーに統一する
     const makeKey = (m: Partial<Material>, includeCategory = true) => {
         const name = normalizeForSearch(m.name || '');
         if (!name) return null;
         const model = normalizeForSearch(m.model || '');
         const dims = normalizeForSearch(m.dimensions || '');
-        // 型式・寸法が共に空欄の品名のみ資材は、サイズ・メーカーが指定されていればキーに含めて別サイズ同士の潰れを防ぐ
-        const extra = (!model && !dims)
-            ? `${normalizeForSearch((m as any).size || '')}||${normalizeForSearch(m.manufacturer || '')}`
-            : '';
+        const mfg = normalizeForSearch(m.manufacturer || '');
+        const size = normalizeForSearch((m as any).size || '');
         if (!includeCategory) {
-            return [name, model, dims, extra].join('||');
+            return [name, model, dims, mfg, size].join('||');
         }
         const cat = normalizeForSearch(m.category || '消耗品・雑材');
-        return [name, model, dims, cat, extra].join('||');
+        return [name, model, dims, cat, mfg, size].join('||');
     };
 
     const isBetterKeeper = (candidate: Material, current: Material) => {
@@ -202,9 +206,12 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
         return (candidate.updatedAt || 0) > (current.updatedAt || 0);
     };
 
+    // 取込開始前のオリジナル状態を保持（同一IDが複数行あるバッチで元の品目のキー判定に使う）
+    const initialById = new Map<string, Material>();
     existingSnap.docs.forEach(d => {
         const mat = { ...(d.data() as any), id: d.id } as Material;
         existingById.set(mat.id, mat);
+        initialById.set(mat.id, mat);
         const k = makeKey(mat, true);
         if (k) {
             const prev = existingByKey.get(k);
@@ -221,8 +228,14 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
         }
     });
 
+    // バッチ内で同一の資材IDが何回出現するかを事前カウント（Excel行コピーによるID重複の安全な見分けに使う）
+    const rawIdCounts = new Map<string, number>();
+    items.forEach(item => {
+        const rid = typeof item.id === 'string' ? item.id.trim() : '';
+        if (rid) rawIdCounts.set(rid, (rawIdCounts.get(rid) || 0) + 1);
+    });
+
     const operationsById = new Map<string, { ref: any; data: any; merge: boolean; isUpdate: boolean }>();
-    const seenRawIdsInBatch = new Set<string>();
     const now = Date.now();
 
     items.forEach(item => {
@@ -230,15 +243,25 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
         if (!name) return;
 
         const hasIncomingCategory = typeof item.category === 'string' && item.category.trim() !== '';
+        const hasIncomingUnit = typeof item.unit === 'string' && item.unit.trim() !== '';
         const normalizedItem: Partial<Material> = {
             ...item,
             name,
         };
         if (typeof item.model === 'string') normalizedItem.model = item.model.trim();
         if (typeof item.dimensions === 'string') normalizedItem.dimensions = item.dimensions.trim();
-        if (hasIncomingCategory) normalizedItem.category = item.category!.trim();
+        if (hasIncomingCategory) {
+            normalizedItem.category = item.category!.trim();
+        } else {
+            // JSON/AI等から category: "" が渡された場合も既存資材の分類を空で潰さず、新規作成時は既定値「消耗品・雑材」を使う
+            delete normalizedItem.category;
+        }
         if (typeof item.manufacturer === 'string') normalizedItem.manufacturer = item.manufacturer.trim();
-        if (typeof item.unit === 'string' && item.unit.trim() !== '') normalizedItem.unit = item.unit.trim();
+        if (hasIncomingUnit) {
+            normalizedItem.unit = item.unit!.trim();
+        } else {
+            delete normalizedItem.unit;
+        }
         if (typeof item.location === 'string') normalizedItem.location = item.location.trim();
         if (typeof item.notes === 'string') normalizedItem.notes = item.notes.trim();
 
@@ -252,20 +275,21 @@ export const importMaterials = async (items: Partial<Material>[]): Promise<{ add
 
         let byId = rawId ? existingById.get(rawId) : undefined;
         if (byId && rawId) {
-            if (seenRawIdsInBatch.has(rawId)) {
-                // Excel上で行コピーして寸法等を書き換えた結果、同一IDがバッチ内で複数回出現した場合：
-                // キーが変わっていれば既存行の上書きではなく新規（またはキー一致先）として扱う
-                const prevKey = makeKey(byId, hasIncomingCategory);
+            const countInBatch = rawIdCounts.get(rawId) || 1;
+            if (countInBatch > 1) {
+                // 同一資材IDが表内に2回以上出現（Excel行コピー等）：
+                // 取込前の元資材と同じキーを持つ行だけを元IDに当て、寸法等を書き換えたコピー行は別資材（新規またはキー一致先）へ回す
+                // これにより、コピー行が元の行より上に置かれても元の資材IDが書き換わらず、在庫二重計上も防げる
+                const origMat = initialById.get(rawId) || byId;
+                const origKey = makeKey(origMat, hasIncomingCategory);
                 const currKey = hasIncomingCategory ? kFull : kNoCat;
-                if (prevKey !== currKey) {
+                if (origKey !== currKey) {
                     byId = undefined;
                 }
-            } else if (byKey && byKey.id !== byId.id) {
-                // ID一致先を更新すると別IDの既存4項目キーと衝突する場合は、4項目一致側を優先して重複発生を防ぐ
-                byId = undefined;
             }
+            // ※ countInBatch === 1（表に1回だけ出る実在資材ID）は必ず自身の資材IDへ書き込む
+            //   （名前キーで別の資材IDへ吸い込まれて往復時に値が入れ替わる・列の少ない表で別資材に当たる不具合を根絶）
         }
-        if (rawId) seenRawIdsInBatch.add(rawId);
 
         const matched = byId || byKey;
 
@@ -622,12 +646,15 @@ export const deduplicateMaterials = async (items: Material[]): Promise<number> =
         const model = (item.model || '').trim();
         const dims  = (item.dimensions || '').trim();
         const cat   = (item.category   || '').trim();
+        const mfg   = (item.manufacturer || '').trim();
+        const size  = ((item as any).size || '').trim();
 
         // 品名が空、または model・dimensions が両方空の場合は重複判定しない
         // （寸法で区別される規格品が誤削除されるのを防ぐ）
+        // ※メーカー・規格が異なる品は別資材として扱い統合しない
         if (!name || (!model && !dims)) continue;
 
-        const key = [name, model, dims, cat].join('||');
+        const key = [name, model, dims, cat, mfg, size].join('||');
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key)!.push(item);
     }
