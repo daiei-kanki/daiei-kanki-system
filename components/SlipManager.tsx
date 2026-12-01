@@ -991,6 +991,7 @@ export const SlipManager: React.FC<{
     mode: 'sales' | 'return';
     initialTab?: 'create' | 'pending' | 'reslip' | 'history';
     onClose: () => void;
+    onClearDefaultSite?: () => void;
     cart: SlipItem[];
     onUpdateCart: React.Dispatch<React.SetStateAction<SlipItem[]>>;
     onClearCart: () => void;
@@ -1002,7 +1003,7 @@ export const SlipManager: React.FC<{
     settings: AppSettings | null;
     onTabChange?: (tab: 'create' | 'pending' | 'reslip' | 'history') => void;
     onEditModeChange?: (isEditing: boolean) => void;
-}> = ({ mode, initialTab = 'create', onClose, cart, onUpdateCart, onClearCart, defaultCustomer, defaultSite, customers, pricingRules, masterItems, settings, onTabChange, onEditModeChange }) => {
+}> = ({ mode, initialTab = 'create', onClose, onClearDefaultSite, cart, onUpdateCart, onClearCart, defaultCustomer, defaultSite, customers, pricingRules, masterItems, settings, onTabChange, onEditModeChange }) => {
     const [activeTab, setActiveTab] = useState<'create' | 'pending' | 'reslip' | 'history'>(initialTab);
     const [activeMode, setActiveMode] = useState<'sales' | 'return'>(mode);
 
@@ -1603,32 +1604,100 @@ export const SlipManager: React.FC<{
         setSelectedSuggestions(new Map());
     };
 
-    const handleRecalculateCartPrices = useCallback(() => {
-        if (cart.length === 0 || activeMode === 'return') return;
-        const changes: { index: number; name: string; oldPrice: number; newPrice: number }[] = [];
-        const nextCart = cart.map((item, idx) => {
+    const lastCheckedCustomerRef = useRef<string>((defaultCustomer || '').trim());
+    const [recalcModal, setRecalcModal] = useState<{
+        reason: 'manual' | 'customer_change';
+        targetCustomer: string;
+        targetSite: string;
+        rows: {
+            cartIndex: number;
+            itemId: string;
+            name: string;
+            model: string;
+            dimensions: string;
+            oldPrice: number;
+            newPrice: number;
+            isLocked: boolean;
+            selected: boolean;
+        }[];
+    } | null>(null);
+
+    const openRecalcModal = useCallback((targetCust: string, targetSiteVal: string, reason: 'manual' | 'customer_change') => {
+        if (cart.length === 0 || activeMode === 'return' || editingSlipId || reslipToDeleteId) return;
+        const rows: {
+            cartIndex: number;
+            itemId: string;
+            name: string;
+            model: string;
+            dimensions: string;
+            oldPrice: number;
+            newPrice: number;
+            isLocked: boolean;
+            selected: boolean;
+        }[] = [];
+        cart.forEach((item, idx) => {
             const realId = (item as any).originalMaterialId || (item.id.includes('__') ? item.id.split('__')[0] : item.id);
             const master = masterItems.find(mi => mi.id === realId);
-            if (!master) return item;
-            const newPrice = getAppliedPrice(master, customerName, siteName, pricingRules);
+            if (!master) return;
+            const newPrice = getAppliedPrice(master, targetCust, targetSiteVal, pricingRules);
             const oldPrice = item.appliedPrice ?? 0;
             if (newPrice !== oldPrice) {
-                changes.push({ index: idx + 1, name: item.name, oldPrice, newPrice });
-                return { ...item, appliedPrice: newPrice };
+                const isLocked = Boolean((item as any)._priceLocked);
+                rows.push({
+                    cartIndex: idx,
+                    itemId: item.id,
+                    name: item.name,
+                    model: item.model || '',
+                    dimensions: item.dimensions || '',
+                    oldPrice,
+                    newPrice,
+                    isLocked,
+                    selected: reason === 'manual' ? true : !isLocked
+                });
             }
-            return item;
         });
-        if (changes.length === 0) {
-            alert('現在の顧客・現場の単価ルールで変更される明細はありません。');
+        if (rows.length === 0) {
+            if (reason === 'manual') {
+                alert('現在の顧客・現場の単価ルールで変更される明細はありません。');
+            }
             return;
         }
-        const previewLines = changes.slice(0, 15).map(c =>
-            `#${c.index} ${c.name}: ¥${c.oldPrice.toLocaleString()} → ¥${c.newPrice.toLocaleString()}`
-        ).join('\n') + (changes.length > 15 ? `\n…他 ${changes.length - 15} 件` : '');
-        if (window.confirm(`現在の顧客（${customerName || '未選択'}）・現場（${siteName || '共通'}）の単価で以下の ${changes.length} 件の単価を付け直しますか？\n\n${previewLines}`)) {
-            onUpdateCart(nextCart);
+        setRecalcModal({
+            reason,
+            targetCustomer: targetCust,
+            targetSite: targetSiteVal,
+            rows
+        });
+    }, [cart, activeMode, editingSlipId, reslipToDeleteId, masterItems, pricingRules]);
+
+    const handleRecalculateCartPrices = useCallback(() => {
+        openRecalcModal(customerName, siteName, 'manual');
+    }, [openRecalcModal, customerName, siteName]);
+
+    const handleApplyRecalcModal = useCallback(() => {
+        if (!recalcModal) return;
+        const selectedPriceMap = new Map<string, number>();
+        recalcModal.rows.forEach(r => {
+            if (r.selected) selectedPriceMap.set(r.itemId, r.newPrice);
+        });
+        if (selectedPriceMap.size > 0) {
+            onUpdateCart(prev => prev.map(item =>
+                selectedPriceMap.has(item.id)
+                    ? { ...item, appliedPrice: selectedPriceMap.get(item.id)! }
+                    : item
+            ));
         }
-    }, [cart, activeMode, masterItems, customerName, siteName, pricingRules, onUpdateCart]);
+        setRecalcModal(null);
+    }, [recalcModal, onUpdateCart]);
+
+    const promptRecalcIfCustomerChanged = useCallback((nextCustomer: string) => {
+        const trimmed = nextCustomer.trim();
+        if (trimmed === lastCheckedCustomerRef.current) return;
+        lastCheckedCustomerRef.current = trimmed;
+        if (activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && trimmed) {
+            openRecalcModal(trimmed, siteName, 'customer_change');
+        }
+    }, [activeMode, editingSlipId, reslipToDeleteId, cart.length, siteName, openRecalcModal]);
 
     const handleManualAdd = useCallback(() => {
         const newItem: SlipItem = {
@@ -1954,6 +2023,7 @@ export const SlipManager: React.FC<{
                     setEditingSlipId(null);
                     onClearCart();
                     setSiteName('');
+                    if (onClearDefaultSite) onClearDefaultSite();
                     setOrderingPerson('');
                     setCustomerOrderNumber('');
                     setNote('');
@@ -2696,6 +2766,97 @@ export const SlipManager: React.FC<{
 
     return (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+            {recalcModal && (
+                <div className="fixed inset-0 z-[130] bg-slate-900/75 flex items-center justify-center p-4">
+                    <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+                        <div className="p-5 border-b bg-blue-50/70 flex justify-between items-center">
+                            <div>
+                                <h3 className="font-black text-slate-900 text-base">
+                                    {recalcModal.reason === 'customer_change'
+                                        ? '顧客が変更されました — 単価を再計算しますか？'
+                                        : '単価の再計算確認'}
+                                </h3>
+                                <p className="text-xs text-slate-600 font-bold mt-0.5">
+                                    対象: {recalcModal.targetCustomer || '未選択'} / 現場: {recalcModal.targetSite || '共通'}（変更候補 全 {recalcModal.rows.length} 件）
+                                </p>
+                            </div>
+                            <button type="button" onClick={() => setRecalcModal(null)} className="p-2 hover:bg-slate-200 rounded-xl">
+                                <X size={18} />
+                            </button>
+                        </div>
+                        <div className="px-5 py-2.5 bg-slate-50 border-b flex items-center justify-between text-xs">
+                            <span className="text-slate-500 font-bold">
+                                チェックを入れた行だけ単価を更新します（見積・手打ち単価は保持できます）
+                            </span>
+                            <div className="flex gap-2 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => setRecalcModal(prev => prev ? { ...prev, rows: prev.rows.map(r => ({ ...r, selected: true })) } : null)}
+                                    className="px-2.5 py-1 bg-white border rounded-lg font-bold text-blue-600 hover:bg-blue-50"
+                                >
+                                    すべて選択
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setRecalcModal(prev => prev ? { ...prev, rows: prev.rows.map(r => ({ ...r, selected: false })) } : null)}
+                                    className="px-2.5 py-1 bg-white border rounded-lg font-bold text-slate-600 hover:bg-slate-100"
+                                >
+                                    すべて解除
+                                </button>
+                            </div>
+                        </div>
+                        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 px-5">
+                            {recalcModal.rows.map((r) => (
+                                <label key={r.itemId} className="py-3 flex items-center gap-3 cursor-pointer hover:bg-slate-50/70">
+                                    <input
+                                        type="checkbox"
+                                        checked={r.selected}
+                                        onChange={() => setRecalcModal(prev => prev ? {
+                                            ...prev,
+                                            rows: prev.rows.map(row => row.itemId === r.itemId ? { ...row, selected: !row.selected } : row)
+                                        } : null)}
+                                        className="w-4 h-4 rounded accent-blue-600 shrink-0"
+                                    />
+                                    <div className="flex-1 min-w-0">
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-[11px] font-mono text-slate-400">#{r.cartIndex + 1}</span>
+                                            <span className="font-bold text-sm text-slate-900 truncate">{r.name}</span>
+                                            {r.isLocked && (
+                                                <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 shrink-0">見積・手打ち</span>
+                                            )}
+                                        </div>
+                                        {(r.model || r.dimensions) && (
+                                            <div className="text-[11px] text-slate-500 font-mono truncate">{[r.model, r.dimensions].filter(Boolean).join(' ')}</div>
+                                        )}
+                                    </div>
+                                    <div className="text-right shrink-0 font-mono text-xs font-black">
+                                        <span className="text-slate-400">¥{r.oldPrice.toLocaleString()}</span>
+                                        <span className="mx-1.5 text-slate-300">→</span>
+                                        <span className="text-blue-700">¥{r.newPrice.toLocaleString()}</span>
+                                    </div>
+                                </label>
+                            ))}
+                        </div>
+                        <div className="p-4 border-t bg-slate-50 flex gap-3">
+                            <button
+                                type="button"
+                                onClick={() => setRecalcModal(null)}
+                                className="flex-1 py-3 rounded-2xl border bg-white font-black text-xs text-slate-600 hover:bg-slate-100"
+                            >
+                                元の単価のまま維持（キャンセル）
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleApplyRecalcModal}
+                                disabled={recalcModal.rows.every(r => !r.selected)}
+                                className="flex-1 py-3 rounded-2xl bg-blue-600 text-white font-black text-xs hover:bg-blue-700 disabled:bg-slate-300"
+                            >
+                                選択した {recalcModal.rows.filter(r => r.selected).length} 件の単価を反映
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
             {deletingSlipId && (
                 <div className="fixed inset-0 z-[120] bg-slate-900/80 flex items-center justify-center p-4">
                     <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 flex flex-col gap-4">
@@ -3035,7 +3196,7 @@ export const SlipManager: React.FC<{
                             <div className="lg:col-span-2 space-y-4">
                                 <div className="bg-white p-8 rounded-[2.5rem] border shadow-sm space-y-6">
                                     <div className="grid grid-cols-2 gap-4">
-                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onClick={() => { setCustomerName(c.name); setShowSuggestions(false); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
+                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} onBlur={() => { setTimeout(() => { setShowSuggestions(false); promptRecalcIfCustomerChanged(customerName); }, 180); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onMouseDown={() => { setCustomerName(c.name); setShowSuggestions(false); promptRecalcIfCustomerChanged(c.name); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
                                         <div className="relative">
                                             <label className={`text-[10px] font-black uppercase tracking-widest mb-1 block ${activeMode === 'return' ? 'text-rose-500' : 'text-slate-400'}`}>
                                                 現場名 {activeMode === 'return' && <span className="text-rose-500 normal-case font-bold">（返品時は必ず選択）</span>}
@@ -3123,7 +3284,7 @@ export const SlipManager: React.FC<{
                                             <div className="flex justify-between items-center mb-6">
                                                 <h3 className="text-sm font-black flex items-center gap-2"><ShoppingCart size={18} className="text-blue-600" /> 出庫資材リスト ({cart.length})</h3>
                                                 <div className="flex flex-wrap gap-2">
-                                                    {activeMode === 'sales' && cart.length > 0 && (
+                                                    {activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && (
                                                         <button onClick={handleRecalculateCartPrices} type="button" className="flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-[10px] font-black hover:bg-blue-100 transition-all">
                                                             <RotateCcw size={13} /> 単価を再計算
                                                         </button>

@@ -49,6 +49,7 @@ const App: React.FC = () => {
     // SlipManager制御用
     const [slipManagerOpen, setSlipManagerOpen] = useState(false);
     const [slipManagerInitialTab, setSlipManagerInitialTab] = useState<'create' | 'pending' | 'reslip' | 'history'>('create');
+    const [slipInitialSite, setSlipInitialSite] = useState<string | null>(null);
     const [isEditingSlip, setIsEditingSlip] = useState(false);
     const [isPrintPageOpen, setIsPrintPageOpen] = useState(false);
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -899,6 +900,7 @@ const App: React.FC = () => {
                                 onAddToSlip={(item, price) => {
                                     const rowUid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
                                     setCart(p => [...p, { ...item, originalMaterialId: item.id, id: `${item.id}__${rowUid}`, quantity: 0, deliveredQuantity: 0, appliedPrice: price, _isNewRow: true } as any]);
+                                    setSlipInitialSite(activeSite || null);
                                     setIsMasterViewOpen(false); setSlipManagerInitialTab('create'); setSlipManagerOpen(true);
                                 }}
                                 sortConfig={sortConfig} onSort={(f) => setSortConfig(p => ({ field: f, direction: p.field === f && p.direction === 'asc' ? 'desc' : 'asc' }))}
@@ -1011,10 +1013,11 @@ const App: React.FC = () => {
                 <SlipManager
                     mode="sales"
                     initialTab={slipManagerInitialTab as 'create' | 'pending' | 'reslip' | 'history'}
-                    onClose={() => setSlipManagerOpen(false)}
+                    onClose={() => { setSlipManagerOpen(false); setSlipInitialSite(null); }}
+                    onClearDefaultSite={() => setSlipInitialSite(null)}
                     cart={cart} onUpdateCart={setCart} onClearCart={() => setCart([])}
                     defaultCustomer={activeCustomer}
-                    defaultSite={activeSite}
+                    defaultSite={slipInitialSite}
                     customers={customers}
                     pricingRules={pricingRules}
                     masterItems={items}
@@ -1044,7 +1047,7 @@ const App: React.FC = () => {
                         });
                         setCart(converted);
                         setActiveCustomer(cust);
-                        setActiveSite(site || null);
+                        setSlipInitialSite(site || null);
                         setSlipManagerInitialTab('create');
                         setSlipManagerOpen(true);
                     }}
