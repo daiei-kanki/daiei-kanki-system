@@ -2,13 +2,14 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { User } from 'firebase/auth';
 import { collection, getDocs, doc, updateDoc, setDoc } from 'firebase/firestore';
 import { db } from './firebaseConfig';
-import { Plus, Package, Search, Loader2, Settings, ClipboardList, Trash2, X, Sparkles, Cloud, Zap, FolderTree, RotateCcw, Save, FileText, Calculator, ArrowRight, CheckCircle2, ChevronDown, LayoutGrid, Droplet, Layers, CircleDot, Box, Wrench, Thermometer, Hammer, Anchor, ShieldCheck, ThermometerSnowflake, Container, Gauge, Construction, Settings2, UserCheck, SearchCode, Database, History, TrendingUp, ShoppingCart, AlertTriangle } from 'lucide-react';
+import { Plus, Package, Search, Loader2, Settings, ClipboardList, Trash2, X, Sparkles, Cloud, Zap, FolderTree, RotateCcw, Save, FileText, Calculator, ArrowRight, CheckCircle2, ChevronDown, LayoutGrid, Droplet, Layers, CircleDot, Box, Wrench, Thermometer, Hammer, Anchor, ShieldCheck, ThermometerSnowflake, Container, Gauge, Construction, Settings2, UserCheck, SearchCode, Database, History, TrendingUp, ShoppingCart, AlertTriangle, Building2 } from 'lucide-react';
 import { MaterialItem, SortConfig, SortField, PricingRule, SlipItem, Slip, Customer, MATERIAL_CATEGORIES, DeliveryDestination, Estimate, AppSettings } from './types';
 import { MaterialForm } from './components/MaterialForm';
 import { MaterialTable } from './components/MaterialTable';
 import { MaterialQuickSearch } from './components/MaterialQuickSearch';
 import { StatsCard } from './components/StatsCard';
 import { PricingManager } from './components/PricingManager';
+import { ManufacturerManager } from './components/ManufacturerManager';
 import { SlipManager } from './components/SlipManager';
 import { EstimateManager } from './components/EstimateManager';
 import { MaterialPrintPage } from './components/MaterialPrintPage';
@@ -40,6 +41,7 @@ const App: React.FC = () => {
 
     const [isFormOpen, setIsFormOpen] = useState(false);
     const [isPricingManagerOpen, setIsPricingManagerOpen] = useState(false);
+    const [isManufacturerManagerOpen, setIsManufacturerManagerOpen] = useState(false);
     const [isEstimateManagerOpen, setIsEstimateManagerOpen] = useState(false);
     const [isMasterViewOpen, setIsMasterViewOpen] = useState(false);
     const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
@@ -922,6 +924,9 @@ const App: React.FC = () => {
                                 <button onClick={() => setIsPricingManagerOpen(true)} className="flex items-center gap-2 bg-indigo-600 text-white p-3 md:px-6 md:py-3 rounded-2xl text-xs font-black shadow-lg hover:bg-indigo-700 transition-all active:scale-95">
                                     <UserCheck size={18} /> <span className="hidden md:inline">顧客設定</span>
                                 </button>
+                                <button onClick={() => setIsManufacturerManagerOpen(true)} className="flex items-center gap-2 bg-teal-600 text-white p-3 md:px-5 md:py-3 rounded-2xl text-xs font-black shadow-lg hover:bg-teal-700 transition-all active:scale-95">
+                                    <Building2 size={18} /> <span className="hidden md:inline">メーカー管理</span>
+                                </button>
                                 <button onClick={() => setIsPOManagerOpen(true)} className="flex items-center gap-2 bg-emerald-600 text-white p-3 md:px-6 md:py-3 rounded-2xl text-xs font-black shadow-lg hover:bg-emerald-700 transition-all active:scale-95">
                                     <ShoppingCart size={18} /> <span className="hidden md:inline">発注・入荷管理</span>
                                 </button>
@@ -1047,7 +1052,54 @@ const App: React.FC = () => {
             {/* Hidden file input for AI upload */}
             <input type="file" ref={fileInputRef} onChange={handleAIUpload} className="hidden" accept=".xlsx,.xls,.csv,image/*,application/pdf" />
 
-            {isFormOpen && <MaterialForm isOpen={isFormOpen} onClose={() => { setIsFormOpen(false); setEditingItem(null); }} onSave={async data => { try { if (editingItem) await storage.updateMaterial(editingItem.id, data); else await storage.addMaterial(data); setIsFormOpen(false); setEditingItem(null); } catch (e: any) { if (e.message === 'DUPLICATE_MATERIAL') { alert('エラー：この資材（分類・品名・型式・寸法）は既に登録されています。重複登録はできません。'); } else { alert('保存に失敗しました。'); console.error(e); } } }} initialData={editingItem} settings={settings} items={items} onUpdateCategories={async (cats) => { if (settings) await storage.updateSettings(settings.id || 'new', { ...settings, categories: cats }); }} />}
+            {isFormOpen && (
+                <MaterialForm
+                    isOpen={isFormOpen}
+                    onClose={() => { setIsFormOpen(false); setEditingItem(null); }}
+                    onSave={async data => {
+                        try {
+                            if (editingItem) await storage.updateMaterial(editingItem.id, data);
+                            else await storage.addMaterial(data);
+                            setIsFormOpen(false);
+                            setEditingItem(null);
+                        } catch (e: any) {
+                            if (e.message === 'DUPLICATE_MATERIAL') {
+                                alert('エラー：この資材（分類・品名・型式・寸法・メーカー・規格）は既に登録されています。重複登録はできません。');
+                            } else {
+                                alert('保存に失敗しました。');
+                                console.error(e);
+                            }
+                        }
+                    }}
+                    initialData={editingItem}
+                    settings={settings}
+                    items={items}
+                    onUpdateCategories={async (cats) => { if (settings) await storage.updateSettings((settings as any).id || 'new', { ...settings, categories: cats }); }}
+                    onUpdateManufacturers={async (mfgs) => {
+                        if (settings) {
+                            await storage.updateSettings((settings as any).id || 'new', { ...settings, manufacturers: mfgs });
+                        } else {
+                            await storage.updateSettings('new', { companyName: '', categories: [...MATERIAL_CATEGORIES], manufacturers: mfgs });
+                        }
+                    }}
+                    onOpenManufacturerManager={() => setIsManufacturerManagerOpen(true)}
+                />
+            )}
+            {isManufacturerManagerOpen && (
+                <ManufacturerManager
+                    isOpen={isManufacturerManagerOpen}
+                    onClose={() => setIsManufacturerManagerOpen(false)}
+                    items={items}
+                    settings={settings}
+                    onUpdateManufacturers={async (mfgs) => {
+                        if (settings) {
+                            await storage.updateSettings((settings as any).id || 'new', { ...settings, manufacturers: mfgs });
+                        } else {
+                            await storage.updateSettings('new', { companyName: '', categories: [...MATERIAL_CATEGORIES], manufacturers: mfgs });
+                        }
+                    }}
+                />
+            )}
             {isPricingManagerOpen && <PricingManager rules={pricingRules} customers={customers} items={items} onClose={() => setIsPricingManagerOpen(false)} />}
             {slipManagerOpen && (
                 <SlipManager

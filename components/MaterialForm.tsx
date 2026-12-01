@@ -1,7 +1,8 @@
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MaterialItem, MATERIAL_CATEGORIES, AppSettings } from '../types';
-import { Plus, Save, X, Link as LinkIcon, Calculator, RotateCcw, Box, Ruler, MapPin, Settings2 } from 'lucide-react';
+import { Plus, Save, X, Link as LinkIcon, Calculator, RotateCcw, Box, Ruler, MapPin, Settings2, Building2 } from 'lucide-react';
+import { normalizeForSearch } from '../services/searchUtils';
 
 // Added isOpen and renamed onCancel to onClose to match App.tsx usage.
 // Updated onSave return type to allow Promise as it's used in App.tsx.
@@ -13,10 +14,12 @@ interface MaterialFormProps {
   isOpen?: boolean;
   settings?: AppSettings | null;
   onUpdateCategories?: (cats: string[]) => Promise<void>;
+  onUpdateManufacturers?: (mfgs: string[]) => Promise<void>;
+  onOpenManufacturerManager?: () => void;
   items?: MaterialItem[];
 }
 
-export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, initialData, defaultCategory = "鋼管類", isOpen, settings, onUpdateCategories, items = [] }) => {
+export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, initialData, defaultCategory = "鋼管類", isOpen, settings, onUpdateCategories, onUpdateManufacturers, onOpenManufacturerManager, items = [] }) => {
   // Expanded state to include required Material fields missing in previous implementation
   const [formData, setFormData] = useState({
     category: defaultCategory,
@@ -40,8 +43,53 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
   const [calcType, setCalcType] = useState<'selling_from_list' | 'selling_from_cost' | 'cost_from_list'>('selling_from_list');
   const [showCategoryManager, setShowCategoryManager] = useState(false);
   const [newCategoryInput, setNewCategoryInput] = useState('');
+  const [showMfgDropdown, setShowMfgDropdown] = useState(false);
   // 定価編集開始時の値を保持する（掴け率スライド用）
   const prevListPriceRef = useRef<number>(0);
+
+  // 取り扱いメーカー候補一覧（設定の登録済みメーカー＋資材マスターで使用中のメーカーを件数順に統合）
+  const manufacturerOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    (settings?.manufacturers || []).forEach(m => {
+      const t = (m || '').trim();
+      if (t && !counts.has(t)) counts.set(t, 0);
+    });
+    items.forEach(it => {
+      const t = (it.manufacturer || '').trim();
+      if (t) counts.set(t, (counts.get(t) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count, norm: normalizeForSearch(name) }))
+      .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.name.localeCompare(b.name, 'ja')));
+  }, [items, settings?.manufacturers]);
+
+  const filteredMfgOptions = useMemo(() => {
+    const q = normalizeForSearch(formData.manufacturer);
+    if (!q) return manufacturerOptions.slice(0, 60);
+    return manufacturerOptions.filter(m => m.norm.includes(q)).slice(0, 40);
+  }, [manufacturerOptions, formData.manufacturer]);
+
+  // 手打ち中のメーカー名が既存メーカーと完全一致しない場合、似た登録済みメーカーを検出して表記ゆれを警告
+  const similarRegisteredMfgs = useMemo(() => {
+    const raw = formData.manufacturer.trim();
+    if (!raw) return [];
+    if (manufacturerOptions.some(m => m.name === raw)) return [];
+    const stripCorp = (s: string) =>
+      normalizeForSearch(s)
+        .replace(/株式会社|有限会社|合同会社|\(株\)|（株）|㈱|\(有\)|（有）|㈲/g, '')
+        .replace(/[\s\-・.()（）]/g, '');
+    const core = stripCorp(raw);
+    if (!core) return [];
+    return manufacturerOptions
+      .filter(m => {
+        const mc = stripCorp(m.name);
+        if (!mc) return false;
+        if (mc === core) return true;
+        if (core.length >= 2 && mc.length >= 2 && (mc.includes(core) || core.includes(mc))) return true;
+        return false;
+      })
+      .slice(0, 4);
+  }, [formData.manufacturer, manufacturerOptions]);
 
   useEffect(() => {
     if (initialData) {
@@ -133,10 +181,11 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
+    const trimmedMfg = formData.manufacturer.trim();
     const currentData = {
       category: formData.category,
       name: formData.name,
-      manufacturer: formData.manufacturer,
+      manufacturer: trimmedMfg,
       model: formData.model,
       dimensions: formData.dimensions,
       size: formData.size,
@@ -149,6 +198,11 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
       costPrice: Number(formData.costPrice) || 0,
       sourceUrl: formData.sourceUrl,
     };
+
+    if (trimmedMfg && onUpdateManufacturers && !(settings?.manufacturers || []).includes(trimmedMfg)) {
+      const nextMfgs = Array.from(new Set([...manufacturerOptions.map(m => m.name), trimmedMfg])).sort((a, b) => a.localeCompare(b, 'ja'));
+      onUpdateManufacturers(nextMfgs).catch(console.error);
+    }
 
     onSave(currentData);
   };
@@ -233,9 +287,66 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
               <label className="flex items-center gap-2 text-[10px] font-black text-slate-400 uppercase tracking-widest min-h-[20px]">品名 (名称)</label>
               <input type="text" name="name" required value={formData.name} onChange={e => setFormData(p => ({ ...p, name: e.target.value }))} placeholder="例: VP管、SGP白エルボ" className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-2xl focus:ring-0 focus:border-blue-500 focus:bg-white transition-all outline-none font-bold text-sm" />
             </div>
-            <div className="space-y-1.5">
-              <label className="flex items-center gap-2 text-[10px] font-black text-slate-400 uppercase tracking-widest min-h-[20px]">メーカー (製造元)</label>
-              <input type="text" name="manufacturer" value={formData.manufacturer} onChange={e => setFormData(p => ({ ...p, manufacturer: e.target.value }))} placeholder="例: セキスイ、クボタ" className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-2xl focus:ring-0 focus:border-blue-500 focus:bg-white transition-all outline-none font-bold text-sm" />
+            <div className="space-y-1.5 relative">
+              <label className="flex items-center gap-2 text-[10px] font-black text-slate-400 uppercase tracking-widest min-h-[20px]">
+                メーカー (製造元)
+                {onOpenManufacturerManager && (
+                  <button
+                    type="button"
+                    onClick={onOpenManufacturerManager}
+                    className="ml-auto flex items-center gap-1 text-[9px] text-teal-600 hover:text-teal-800 font-black transition-colors"
+                  >
+                    <Building2 size={11} />メーカーを管理
+                  </button>
+                )}
+              </label>
+              <input
+                type="text"
+                name="manufacturer"
+                value={formData.manufacturer}
+                onFocus={() => setShowMfgDropdown(true)}
+                onBlur={() => setTimeout(() => setShowMfgDropdown(false), 180)}
+                onChange={e => { setFormData(p => ({ ...p, manufacturer: e.target.value })); setShowMfgDropdown(true); }}
+                placeholder="取り扱いメーカー一覧から選択・検索..."
+                autoComplete="off"
+                className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-2xl focus:ring-0 focus:border-teal-500 focus:bg-white transition-all outline-none font-bold text-sm"
+              />
+              {showMfgDropdown && filteredMfgOptions.length > 0 && (
+                <div className="absolute left-0 right-0 top-[68px] z-30 bg-white border-2 border-teal-100 shadow-xl rounded-2xl max-h-52 overflow-y-auto divide-y divide-slate-50">
+                  <div className="px-3 py-1.5 bg-teal-50/70 text-[9px] font-black text-teal-700 uppercase tracking-widest sticky top-0">
+                    取り扱いメーカー一覧（クリックで選択）
+                  </div>
+                  {filteredMfgOptions.map(m => (
+                    <div
+                      key={m.name}
+                      onMouseDown={() => { setFormData(p => ({ ...p, manufacturer: m.name })); setShowMfgDropdown(false); }}
+                      className="px-4 py-2.5 hover:bg-teal-50 cursor-pointer flex items-center justify-between text-sm font-bold text-slate-800"
+                    >
+                      <span>{m.name}</span>
+                      <span className="text-[10px] font-mono text-slate-400">{m.count}件</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {similarRegisteredMfgs.length > 0 && (
+                <div className="mt-1.5 p-2.5 bg-amber-50 border border-amber-200 rounded-xl space-y-1.5">
+                  <p className="text-[10px] font-black text-amber-800">
+                    ⚠ 表記ゆれ注意：似た登録済みメーカーがあります（クリックで統一）
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {similarRegisteredMfgs.map(m => (
+                      <button
+                        key={m.name}
+                        type="button"
+                        onClick={() => setFormData(p => ({ ...p, manufacturer: m.name }))}
+                        className="px-2.5 py-1 bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 rounded-lg text-xs font-black"
+                      >
+                        {m.name} ({m.count}件)
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

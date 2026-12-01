@@ -16,6 +16,7 @@ export interface AppSettings {
   email?: string;
   invoiceNumber?: string;
   categories: string[];
+  manufacturers?: string[];
   adminPassword?: string;
   securityQuestion?: string;
   securityAnswer?: string;

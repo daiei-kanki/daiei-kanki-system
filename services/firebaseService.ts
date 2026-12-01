@@ -176,6 +176,43 @@ export const bulkSetCategory = async (ids: string[], newCategory: string) => {
     await batch.commit();
 };
 
+/**
+ * 資材マスター内のメーカー名を一括で置換・統合する（表記ゆれ整理・取り扱いメーカー統一用）
+ * fromNames に一致するメーカー名を持つ資材をすべて toName へ更新し、更新件数を返す。
+ */
+export const renameManufacturerInMaterials = async (fromNames: string[], toName: string): Promise<number> => {
+    const targetName = toName.trim();
+    const sourceSet = new Set(fromNames.map(n => n.trim()).filter(n => n !== '' && n !== targetName));
+    if (!targetName || sourceSet.size === 0) return 0;
+
+    const snap = await getDocs(collection(db, COLLECTIONS.MATERIALS));
+    const targetDocIds: string[] = [];
+    snap.docs.forEach(d => {
+        const currentMfg = String((d.data() as any).manufacturer || '').trim();
+        if (sourceSet.has(currentMfg)) {
+            targetDocIds.push(d.id);
+        }
+    });
+
+    if (targetDocIds.length === 0) return 0;
+
+    const now = Date.now();
+    const CHUNK = 450;
+    for (let i = 0; i < targetDocIds.length; i += CHUNK) {
+        const chunk = targetDocIds.slice(i, i + CHUNK);
+        const batch = writeBatch(db);
+        chunk.forEach(id => {
+            batch.update(doc(db, COLLECTIONS.MATERIALS, id), {
+                manufacturer: targetName,
+                updatedAt: now
+            });
+        });
+        await batch.commit();
+    }
+
+    return targetDocIds.length;
+};
+
 export const importMaterials = async (items: Partial<Material>[]): Promise<{ addedCount: number; updatedCount: number }> => {
     // 既存資材を取得し、ID一致または正規化4項目一致（addMaterialと同一基準＋分類列省略時の3項目フォールバック）で重複追加を防ぎ上書き更新（upsert）する
     const existingSnap = await getDocs(collection(db, COLLECTIONS.MATERIALS));
