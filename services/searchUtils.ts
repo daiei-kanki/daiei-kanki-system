@@ -176,11 +176,9 @@ export const getAppliedPrice = (item: MaterialItem, activeCustomer: string | nul
     const basePrice = item.sellingPrice || 0;
     if (!activeCustomer || !pricingRules || pricingRules.length === 0) return basePrice;
 
-    // Clear cache if the source rules array has changed
+    // Clear only customer rules cache if the source rules array has changed (keep text normalization caches intact)
     if (pricingRules !== lastPricingRules) {
         customerRulesCache.clear();
-        normalizationCache.clear();
-        strictNormalizationCache.clear();
         lastPricingRules = pricingRules;
     }
 
@@ -293,53 +291,73 @@ export const getAppliedPrice = (item: MaterialItem, activeCustomer: string | nul
  * "Word boundary" here means the character before/after the term is
  * not alphanumeric or Japanese, so "T" won't score 3 against "LT".
  */
-const termScore = (field: string, term: string): number => {
-    if (!field.includes(term)) {
-        const compactField = field.replace(/\s+/g, '');
-        const compactTerm = term.replace(/\s+/g, '');
-        if (compactTerm && compactField.includes(compactTerm)) {
+const BOUNDARY_RE = /[\s\-_\/×x・,.()\[\]{}]/;
+const WORD_CHAR_RE = /[a-z0-9\u3040-\u30ff\u4e00-\u9fff]/;
+const MONTH_TERM_RE = /^\d{4}[-/]\d{1,2}$/;
+
+const isBoundaryChar = (c: string) => BOUNDARY_RE.test(c) || !WORD_CHAR_RE.test(c);
+
+interface PrecomputedSearchEntry {
+    fields: string[];
+    compactFields: string[];
+    historyMonth: string;
+    compactHistoryMonth: string;
+    compactCombined: string;
+    compactCombinedWithMonth: string;
+    sortKey: string;
+}
+
+const precomputedSearchCache = new WeakMap<object, PrecomputedSearchEntry>();
+
+const getPrecomputedSearch = (item: MaterialItem): PrecomputedSearchEntry => {
+    const cached = precomputedSearchCache.get(item);
+    if (cached) return cached;
+
+    const fName = normalizeForSearch(item.name || '');
+    const fCat = normalizeForSearch(item.category || '');
+    const fModel = normalizeForSearch(item.model || '');
+    const fMfg = normalizeForSearch(item.manufacturer || '');
+    const fLoc = normalizeForSearch(item.location || '');
+    const fDims = normalizeForSearch(item.dimensions || '');
+    const fSize = normalizeForSearch(item.size || '');
+    const historyMonth = normalizeForSearch((item as any).historyMonth || '');
+
+    const fields = [fName, fCat, fModel, fMfg, fLoc, fDims, fSize];
+    const compactFields = fields.map(f => (f.indexOf(' ') !== -1 ? f.replace(/\s+/g, '') : f));
+    const compactHistoryMonth = historyMonth.indexOf(' ') !== -1 ? historyMonth.replace(/\s+/g, '') : historyMonth;
+    const compactCombined = compactFields.join('\0');
+    const compactCombinedWithMonth = compactHistoryMonth ? `${compactCombined}\0${compactHistoryMonth}` : compactCombined;
+    const sortKey = `${fName} ${fModel} ${fDims}`;
+
+    const entry: PrecomputedSearchEntry = {
+        fields,
+        compactFields,
+        historyMonth,
+        compactHistoryMonth,
+        compactCombined,
+        compactCombinedWithMonth,
+        sortKey
+    };
+    precomputedSearchCache.set(item, entry);
+    return entry;
+};
+
+const termScorePrecomputed = (field: string, compactField: string, term: string, compactTerm: string): number => {
+    const idx = field.indexOf(term);
+    if (idx === -1) {
+        if (compactTerm && compactField.indexOf(compactTerm) !== -1) {
             return compactField === compactTerm ? 4 : 1;
         }
         return 0;
     }
     if (field === term) return 4;
 
-    // Word-boundary check using surrounding characters
-    const idx = field.indexOf(term);
     const before = idx > 0 ? field[idx - 1] : ' ';
     const after = idx + term.length < field.length ? field[idx + term.length] : ' ';
-    const isBoundaryChar = (c: string) => /[\s\-_\/×x・,.()\[\]{}]/.test(c) || !/[a-z0-9\u3040-\u30ff\u4e00-\u9fff]/.test(c);
     if (isBoundaryChar(before) && isBoundaryChar(after)) return 3;
 
-    if (field.startsWith(term)) return 2;
+    if (idx === 0) return 2;
     return 1;
-};
-
-/**
- * Computes the total relevance score for an item against all search terms.
- * Returns null if any term is not matched at all (filter-out).
- */
-const itemRelevanceScore = (item: MaterialItem, terms: string[]): number | null => {
-    const fields = [
-        normalizeForSearch(item.name || ''),
-        normalizeForSearch(item.category || ''),
-        normalizeForSearch(item.model || ''),
-        normalizeForSearch(item.manufacturer || ''),
-        normalizeForSearch(item.location || ''),
-        normalizeForSearch(item.dimensions || ''),
-        normalizeForSearch(item.size || ''),
-    ];
-    const historyMonthField = normalizeForSearch((item as any).historyMonth || '');
-
-    let totalScore = 0;
-    for (const term of terms) {
-        const isMonthTerm = /^\d{4}[-/]\d{1,2}$/.test(term);
-        const targetFields = (isMonthTerm && historyMonthField) ? [...fields, historyMonthField] : fields;
-        const best = Math.max(...targetFields.map(f => termScore(f, term)));
-        if (best === 0) return null; // term not found → filter out
-        totalScore += best;
-    }
-    return totalScore;
 };
 
 /**
@@ -350,22 +368,59 @@ const itemRelevanceScore = (item: MaterialItem, terms: string[]): number | null 
 export const filterAndSortItems = (items: MaterialItem[], searchTerms: string): MaterialItem[] => {
     if (!searchTerms.trim()) return items;
 
-    const terms = searchTerms.split(/\s+/).map(t => normalizeForSearch(t)).filter(t => t.length > 0);
+    const rawTerms = searchTerms.split(/\s+/).map(t => normalizeForSearch(t)).filter(t => t.length > 0);
+    if (rawTerms.length === 0) return items;
+
+    const preparedTerms = rawTerms.map(term => ({
+        term,
+        compactTerm: term.indexOf(' ') !== -1 ? term.replace(/\s+/g, '') : term,
+        isMonth: MONTH_TERM_RE.test(term)
+    }));
 
     const scored: Array<{ item: MaterialItem; score: number; sortKey: string }> = [];
-    for (const item of items) {
-        const score = itemRelevanceScore(item, terms);
-        if (score !== null) {
-            const sortKey = `${normalizeForSearch(item.name)} ${normalizeForSearch(item.model || '')} ${normalizeForSearch(item.dimensions || '')}`;
-            scored.push({ item, score, sortKey });
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const entry = getPrecomputedSearch(item);
+        let totalScore = 0;
+        let matchedAll = true;
+
+        for (let tIdx = 0; tIdx < preparedTerms.length; tIdx++) {
+            const { term, compactTerm, isMonth } = preparedTerms[tIdx];
+            // 高速プレフィルタ: 空白除去連結文字列に含まれなければ7項目すべて不一致が確定するため即スキップ
+            const haystack = isMonth ? entry.compactCombinedWithMonth : entry.compactCombined;
+            if (compactTerm && haystack.indexOf(compactTerm) === -1) {
+                matchedAll = false;
+                break;
+            }
+
+            let best = 0;
+            const fields = entry.fields;
+            const compactFields = entry.compactFields;
+            for (let fIdx = 0; fIdx < fields.length; fIdx++) {
+                const s = termScorePrecomputed(fields[fIdx], compactFields[fIdx], term, compactTerm);
+                if (s > best) {
+                    best = s;
+                    if (best === 4) break;
+                }
+            }
+            if (best < 4 && isMonth && entry.historyMonth) {
+                const s = termScorePrecomputed(entry.historyMonth, entry.compactHistoryMonth, term, compactTerm);
+                if (s > best) best = s;
+            }
+            if (best === 0) {
+                matchedAll = false;
+                break;
+            }
+            totalScore += best;
+        }
+
+        if (matchedAll) {
+            scored.push({ item, score: totalScore, sortKey: entry.sortKey });
         }
     }
 
     scored.sort((a, b) => {
-        // Higher relevance score first
         if (b.score !== a.score) return b.score - a.score;
-
-        // Tie-break: natural sort by precomputed sortKey
         return naturalCompare(a.sortKey, b.sortKey);
     });
 

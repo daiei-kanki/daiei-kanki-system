@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Search, X, Package, MapPin, TrendingUp, DollarSign, Layers, User, MapPinned } from 'lucide-react';
 import { MaterialItem, Customer, PricingRule } from '../types';
 import { normalizeForSearch, filterAndSortItems, getAppliedPrice } from '../services/searchUtils';
@@ -72,25 +72,44 @@ export const MaterialQuickSearch: React.FC<MaterialQuickSearchProps> = ({
     onClose
 }) => {
     const [searchQuery, setSearchQuery] = useState('');
+    const [debouncedQuery, setDebouncedQuery] = useState('');
+    const isComposingRef = useRef(false);
     const [displayLimit, setDisplayLimit] = useState(100);
     const [selectedItem, setSelectedItem] = useState<MaterialItem | null>(null);
 
-    // Filter items based on search (No.15: 初期表示全件8104件描画によるフリーズ防止＋件数表示・続き読み込み対応)
-    const allMatchedItems = useMemo(() => {
-        if (!searchQuery.trim()) return [];
-        return filterAndSortItems(items, searchQuery);
-    }, [items, searchQuery]);
+    // 入力デバウンス（180ms）＋IME変換中スキップにより、連続打鍵時の不要な全件検索と100行再描画の積み重なりを解消
+    useEffect(() => {
+        if (isComposingRef.current) return;
+        if (!searchQuery.trim()) {
+            setDebouncedQuery('');
+            return;
+        }
+        const timer = setTimeout(() => {
+            setDebouncedQuery(searchQuery);
+        }, 180);
+        return () => clearTimeout(timer);
+    }, [searchQuery]);
 
-    const filteredItems = useMemo(() => {
-        return allMatchedItems.slice(0, displayLimit);
-    }, [allMatchedItems, displayLimit]);
+    // Filter items based on search (No.15: 初期表示全件描画防止＋デバウンス＋事前正規化検索＋件数表示・続き読み込み対応)
+    const allMatchedItems = useMemo(() => {
+        if (!debouncedQuery.trim()) return [];
+        return filterAndSortItems(items, debouncedQuery);
+    }, [items, debouncedQuery]);
+
+    const filteredItemsWithPrice = useMemo(() => {
+        const sliced = allMatchedItems.slice(0, displayLimit);
+        return sliced.map(item => ({
+            item,
+            appliedPrice: activeCustomer ? getAppliedPrice(item, activeCustomer, activeSite, pricingRules) : (item.sellingPrice || 0)
+        }));
+    }, [allMatchedItems, displayLimit, activeCustomer, activeSite, pricingRules]);
 
     const handleSelectItem = React.useCallback((item: MaterialItem) => {
         setSelectedItem(item);
     }, []);
 
     return (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md z-[200] flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-slate-900/75 z-[200] flex items-center justify-center p-4">
             <div className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl h-[85vh] flex flex-col overflow-hidden animate-in zoom-in-95">
                 {/* Header */}
                 <div className="p-4 sm:p-6 border-b flex justify-between items-center bg-indigo-50/50">
@@ -133,6 +152,14 @@ export const MaterialQuickSearch: React.FC<MaterialQuickSearchProps> = ({
                         <input
                             type="text"
                             value={searchQuery}
+                            onCompositionStart={() => { isComposingRef.current = true; }}
+                            onCompositionEnd={(e) => {
+                                isComposingRef.current = false;
+                                const val = (e.target as HTMLInputElement).value;
+                                setSearchQuery(val);
+                                setDebouncedQuery(val);
+                                setDisplayLimit(100);
+                            }}
                             onChange={(e) => { setSearchQuery(e.target.value); setDisplayLimit(100); }}
                             placeholder="品名・分類・型式・寸法・規格サイズ・メーカー・棚番号で検索..."
                             className="w-full pl-10 sm:pl-12 pr-4 py-2.5 sm:py-3 bg-white border-2 border-slate-200 rounded-2xl text-sm sm:text-base font-bold outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all"
@@ -143,32 +170,32 @@ export const MaterialQuickSearch: React.FC<MaterialQuickSearchProps> = ({
 
                 {/* Results */}
                 <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-2">
-                    {filteredItems.length === 0 ? (
+                    {filteredItemsWithPrice.length === 0 ? (
                         <div className="text-center py-20">
                             <Package size={48} className="mx-auto text-slate-300 mb-4" />
                             <p className="text-slate-400 font-bold">
-                                {searchQuery ? '該当する資材が見つかりません' : '検索キーワードを入力してください'}
+                                {debouncedQuery.trim() ? '該当する資材が見つかりません' : (searchQuery.trim() ? '検索中...' : '検索キーワードを入力してください')}
                             </p>
                         </div>
                     ) : (
-                        filteredItems.map((item) => (
+                        filteredItemsWithPrice.map(({ item, appliedPrice }) => (
                             <QuickSearchItemRow
                                 key={item.id}
                                 item={item}
-                                appliedPrice={activeCustomer ? getAppliedPrice(item, activeCustomer, activeSite, pricingRules) : (item.sellingPrice || 0)}
+                                appliedPrice={appliedPrice}
                                 hasActiveCustomer={!!activeCustomer}
                                 onSelect={handleSelectItem}
                             />
                         ))
                     )}
-                    {allMatchedItems.length > filteredItems.length && (
+                    {allMatchedItems.length > filteredItemsWithPrice.length && (
                         <div className="pt-2 pb-4 text-center">
                             <button
                                 type="button"
                                 onClick={() => setDisplayLimit(prev => prev + 100)}
                                 className="px-6 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-black text-xs rounded-xl border border-indigo-200 transition-colors"
                             >
-                                さらに100件を表示（全 {allMatchedItems.length.toLocaleString()} 件中 {filteredItems.length.toLocaleString()} 件表示中 / 残り {(allMatchedItems.length - filteredItems.length).toLocaleString()} 件）
+                                さらに100件を表示（全 {allMatchedItems.length.toLocaleString()} 件中 {filteredItemsWithPrice.length.toLocaleString()} 件表示中 / 残り {(allMatchedItems.length - filteredItemsWithPrice.length).toLocaleString()} 件）
                             </button>
                         </div>
                     )}
@@ -176,7 +203,7 @@ export const MaterialQuickSearch: React.FC<MaterialQuickSearchProps> = ({
 
                 {/* Detail Modal */}
                 {selectedItem && (
-                    <div className="absolute inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 z-10" onClick={() => setSelectedItem(null)}>
+                    <div className="absolute inset-0 bg-slate-900/80 flex items-center justify-center p-4 z-10" onClick={() => setSelectedItem(null)}>
                         <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-6 sm:p-8" onClick={(e) => e.stopPropagation()}>
                             <div className="flex justify-between items-start mb-6">
                                 <h3 className="text-xl sm:text-2xl font-black text-slate-900">{selectedItem.name}</h3>

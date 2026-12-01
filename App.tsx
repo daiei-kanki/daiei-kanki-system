@@ -591,6 +591,15 @@ const App: React.FC = () => {
         }
     };
 
+    const totalInventoryCost = useMemo(() => {
+        return items.reduce((s, i) => s + ((i.costPrice || 0) * (i.quantity || 0)), 0);
+    }, [items]);
+
+    const todaySlipsCount = useMemo(() => {
+        const todayStr = getTodayJSTString();
+        return slips.filter(s => s.type !== 'cover' && s.date === todayStr).length;
+    }, [slips]);
+
     const dashboardActions = [
         {
             title: '出庫・返品処理',
@@ -776,9 +785,9 @@ const App: React.FC = () => {
                             <p className="text-slate-500 font-bold mt-2">今日はどのアクションから開始しますか？</p>
                         </div>
                         <div className="flex gap-4">
-                            <StatsCard title="在庫総額(原価)" value={`¥${items.reduce((s, i) => s + ((i.costPrice || 0) * (i.quantity || 0)), 0).toLocaleString()}`} icon={Database} color="rose" compact />
+                            <StatsCard title="在庫総額(原価)" value={`¥${totalInventoryCost.toLocaleString()}`} icon={Database} color="rose" compact />
                             <StatsCard title="資材総数" value={items.length.toLocaleString()} icon={Package} color="blue" compact />
-                            <StatsCard title="本日の伝票" value={slips.filter(s => s.type !== 'cover' && s.date === getTodayJSTString()).length.toString()} icon={TrendingUp} color="emerald" compact />
+                            <StatsCard title="本日の伝票" value={todaySlipsCount.toString()} icon={TrendingUp} color="emerald" compact />
                         </div>
                     </div>
 
