@@ -377,14 +377,19 @@ const App: React.FC = () => {
         if (rawStr === '' || rawStr === '-' || rawStr === 'ー' || rawStr === '―' || rawStr === '－' || rawStr.startsWith('#')) {
             return { value: undefined, invalid: true, rawStr: rawStr || '(空欄)' };
         }
-        // 全角数字・ピリオド・マイナスを半角へ揃え、通貨記号(¥, ￥, 円)やカンマ・空白を除去
-        const cleaned = rawStr
+        // 全角数字・ピリオド・カンマ・マイナスを半角へ揃え、通貨記号(¥, ￥, 円)と空白を除去
+        const normalized = rawStr
             .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
             .replace(/[．]/g, '.')
+            .replace(/[，]/g, ',')
             .replace(/[－−]/g, '-')
-            .replace(/[¥￥円,，\s\u3000]/g, '');
-        if (/^\d+(\.\d+)?$/.test(cleaned)) {
-            const num = Number(cleaned);
+            .replace(/[¥￥円\s\u3000]/g, '');
+        // カンマが含まれる場合は3桁区切り(例: 1,234 / 1,234.5)のみ許可し、「1,5」「1,23」のような不正表記は弾く
+        const validNumFormat = normalized.includes(',')
+            ? /^\d{1,3}(,\d{3})+(\.\d+)?$/.test(normalized)
+            : /^\d+(\.\d+)?$/.test(normalized);
+        if (validNumFormat) {
+            const num = Number(normalized.replace(/,/g, ''));
             if (Number.isFinite(num) && num >= 0) {
                 return { value: num, invalid: false, rawStr };
             }
@@ -409,15 +414,24 @@ const App: React.FC = () => {
             const sheet = workbook.Sheets[workbook.SheetNames[0]];
             if (!sheet) { alert('データが見つかりませんでした。'); return; }
 
-            // Excelの数式エラーセル(#N/A, #VALUE! 等: t==='e')や日付書式セル(1/2 等: wに'/'を含む数値)が sheet_to_json で欠落・シリアル値化するのを防ぐ
+            // Excelの数式エラーセル(#N/A, #VALUE! 等: t==='e')を座標ごとに記録（品名・型式など文字の列のエラーも検出し、「#240」のような正常文字列は誤検知しない）
+            // また日付書式セル(1/2 や 1月2日 等)がシリアル値(46024等)として取り込まれるのを防ぐ
+            const formulaErrorCells = new Map<string, string>();
+            const sheetRange = sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']) : { s: { r: 0, c: 0 } };
             Object.keys(sheet).forEach(cellKey => {
                 if (cellKey.startsWith('!')) return;
                 const cell = sheet[cellKey];
                 if (!cell) return;
                 if (cell.t === 'e') {
-                    sheet[cellKey] = { t: 's', v: cell.w || '#ERROR!', w: cell.w || '#ERROR!' };
-                } else if (!isCsv && cell.t === 'n' && typeof cell.w === 'string' && /^\d{1,4}[/-]\d{1,2}([/-]\d{1,4})?$/.test(cell.w.trim())) {
-                    sheet[cellKey] = { t: 's', v: cell.w.trim(), w: cell.w.trim() };
+                    const errLabel = cell.w || '#ERROR!';
+                    const addr = XLSX.utils.decode_cell(cellKey);
+                    formulaErrorCells.set(`${addr.r - sheetRange.s.r}:${addr.c - sheetRange.s.c}`, errLabel);
+                    sheet[cellKey] = { t: 's', v: errLabel, w: errLabel };
+                } else if (!isCsv && cell.t === 'n' && typeof cell.w === 'string') {
+                    const wTrim = cell.w.trim();
+                    if (/^\d{1,4}[/-]\d{1,2}([/-]\d{1,4})?$/.test(wTrim) || /^\d{1,4}年\d{1,2}月\d{1,2}日$/.test(wTrim) || /^\d{1,2}月\d{1,2}日$/.test(wTrim)) {
+                        sheet[cellKey] = { t: 's', v: wTrim, w: wTrim };
+                    }
                 }
             });
 
@@ -456,30 +470,45 @@ const App: React.FC = () => {
                 const rowArr = rawMatrix[rIdx];
                 if (!Array.isArray(rowArr) || rowArr.every(c => String(c ?? '').trim() === '')) continue;
                 const excelRowNumber = rIdx + 1;
+                const badFields: string[] = [];
+
+                // 文字の列（品名・分類・型式・寸法・規格・メーカー・単位・保管場所・備考・資材ID）にExcel数式エラー(#N/A等)がある行を検出してスキップ
+                const textColChecks: [number, string][] = [
+                    [idxId, '資材ID'], [idxCat, 'カテゴリー'], [idxName, '品名'], [idxMfg, 'メーカー'],
+                    [idxMod, '型式・仕様'], [idxDim, '寸法・サイズ'], [idxSize, '規格・サイズ'],
+                    [idxUnit, '単位'], [idxLoc, '保管場所'], [idxNote, '備考']
+                ];
+                textColChecks.forEach(([cIdx, cLabel]) => {
+                    if (cIdx !== -1 && formulaErrorCells.has(`${rIdx}:${cIdx}`)) {
+                        badFields.push(`${cLabel}="${formulaErrorCells.get(`${rIdx}:${cIdx}`)}"`);
+                    }
+                });
+
                 const name = String(rowArr[idxName] ?? '').trim();
-                if (!name) continue;
+                if (!name && badFields.length === 0) continue;
 
                 const listRes = parseExcelNumericCell(idxList !== -1 ? rowArr[idxList] : undefined, idxList !== -1);
                 const sellRes = parseExcelNumericCell(idxSell !== -1 ? rowArr[idxSell] : undefined, idxSell !== -1);
                 const costRes = parseExcelNumericCell(idxCost !== -1 ? rowArr[idxCost] : undefined, idxCost !== -1);
                 const qtyRes  = parseExcelNumericCell(idxQty  !== -1 ? rowArr[idxQty]  : undefined, idxQty  !== -1);
 
-                const badFields: string[] = [];
                 if (listRes.invalid) badFields.push(`定価="${listRes.rawStr}"`);
                 if (sellRes.invalid) badFields.push(`標準売価="${sellRes.rawStr}"`);
                 if (costRes.invalid) badFields.push(`仕入原価="${costRes.rawStr}"`);
                 if (qtyRes.invalid)  badFields.push(`数量="${qtyRes.rawStr}"`);
 
                 if (badFields.length > 0) {
-                    invalidRows.push(`${excelRowNumber}行目 ${name}: ${badFields.join(', ')}`);
+                    invalidRows.push(`${excelRowNumber}行目 ${name || '(品名エラー)'}: ${badFields.join(', ')}`);
                     continue;
                 }
 
                 const rawId = idxId !== -1 ? String(rowArr[idxId] ?? '').trim() : '';
+                const rawCat = idxCat !== -1 ? String(rowArr[idxCat] ?? '').trim() : '';
+                const rawUnit = idxUnit !== -1 ? String(rowArr[idxUnit] ?? '').trim() : '';
                 const itemPayload: Partial<MaterialItem> = {
                     ...(rawId ? { id: rawId } : {}),
                     name,
-                    ...(idxCat  !== -1 ? { category: String(rowArr[idxCat] ?? '').trim() || '消耗品・雑材' } : {}),
+                    ...(rawCat !== '' ? { category: rawCat } : {}),
                     ...(idxMod  !== -1 ? { model: String(rowArr[idxMod] ?? '').trim() } : {}),
                     ...(idxDim  !== -1 ? { dimensions: String(rowArr[idxDim] ?? '').trim() } : {}),
                     ...(idxSize !== -1 ? { size: String(rowArr[idxSize] ?? '').trim() || undefined } : {}),
@@ -487,7 +516,7 @@ const App: React.FC = () => {
                     ...(idxSell !== -1 && sellRes.value !== undefined ? { sellingPrice: sellRes.value } : {}),
                     ...(idxCost !== -1 && costRes.value !== undefined ? { costPrice: costRes.value } : {}),
                     ...(idxQty  !== -1 && qtyRes.value  !== undefined ? { quantity: qtyRes.value } : {}),
-                    ...(idxUnit !== -1 ? { unit: String(rowArr[idxUnit] ?? '').trim() || '個' } : {}),
+                    ...(rawUnit !== '' ? { unit: rawUnit } : {}),
                     ...(idxNote !== -1 ? { notes: String(rowArr[idxNote] ?? '').trim() } : {}),
                     ...(idxLoc  !== -1 ? { location: String(rowArr[idxLoc] ?? '').trim() } : {}),
                     ...(idxMfg  !== -1 ? { manufacturer: String(rowArr[idxMfg] ?? '').trim() } : {}),
