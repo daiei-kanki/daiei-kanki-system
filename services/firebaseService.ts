@@ -484,6 +484,21 @@ export const updatePricingRule = async (id: string, r: Partial<PricingRule>, opt
 };
 export const deletePricingRule = (id: string) => deleteDoc(doc(db, COLLECTIONS.RULES, id));
 
+export const bulkDeletePricingRules = async (ids: string[]): Promise<number> => {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+    const CHUNK = 450;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+        const chunk = uniqueIds.slice(i, i + CHUNK);
+        const batch = writeBatch(db);
+        chunk.forEach(id => {
+            batch.delete(doc(db, COLLECTIONS.RULES, id));
+        });
+        await batch.commit();
+    }
+    return uniqueIds.length;
+};
+
 export const addSlip = async (s: Omit<Slip, 'id'>) => {
     const data = sanitizeData(s);
     const docRef = await addDoc(collection(db, COLLECTIONS.SLIPS), { ...data, updatedAt: Date.now() });

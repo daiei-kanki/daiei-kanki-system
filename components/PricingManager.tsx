@@ -1,7 +1,7 @@
 
 import React, { useState, useMemo } from 'react';
 import { PricingRule, MaterialItem, Customer, MATERIAL_CATEGORIES } from '../types';
-import { normalizeForSearch, filterAndSortItems } from '../services/searchUtils';
+import { normalizeForSearch, filterAndSortItems, getTodayJSTString } from '../services/searchUtils';
 // Fixed: Added missing Loader2 import from lucide-react
 import { Plus, Trash2, X, Users, Tag, ArrowLeft, ChevronDown, ChevronRight, CheckSquare, Square, Save, UserCheck, Layers, Search, MapPin, AlertCircle, Loader2, Edit3 } from 'lucide-react';
 import * as storage from '../services/firebaseService';
@@ -14,7 +14,7 @@ interface PricingManagerProps {
 }
 
 export const PricingManager = ({ rules, customers, items, onClose }: PricingManagerProps) => {
-    const [view, setView] = useState<'list' | 'edit' | 'orphaned'>('list');
+    const [view, setView] = useState<'list' | 'edit' | 'orphaned' | 'live_rules'>('list');
     const [targetCustomers, setTargetCustomers] = useState<Customer[]>([]);
     const [listSelected, setListSelected] = useState<Set<string>>(new Set<string>());
     const [newCustomerInput, setNewCustomerInput] = useState('');
@@ -105,6 +105,11 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
     const [manualSearchRuleId, setManualSearchRuleId] = useState<string | null>(null);
     const [manualSearchQuery, setManualSearchQuery] = useState('');
 
+    // 有効な単価ルール内訳ビュー用フィルター
+    const [liveMethodFilter, setLiveMethodFilter] = useState<'all' | 'percent_of_list' | 'markup_on_cost' | 'fixed_price'>('all');
+    const [liveCustomerFilter, setLiveCustomerFilter] = useState<string>('all');
+    const [liveSearchQuery, setLiveSearchQuery] = useState('');
+
     const isDiagnosticReady = items.length > 0;
     const masterItemMap = useMemo(() => new Map(items.map(i => [i.id, i])), [items]);
     const orphanedRulesList = useMemo(() => {
@@ -112,6 +117,25 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
         return rules.filter(r => r.materialId && !masterItemMap.has(r.materialId));
     }, [rules, masterItemMap, isDiagnosticReady]);
     const orphanedRulesCount = orphanedRulesList.length;
+
+    const liveRulesList = useMemo(() => {
+        if (!isDiagnosticReady) return [];
+        return rules
+            .filter(r => !r.materialId || masterItemMap.has(r.materialId))
+            .map(r => {
+                const mat = r.materialId ? masterItemMap.get(r.materialId) : undefined;
+                let calcPrice = mat?.sellingPrice || 0;
+                if (r.method === 'fixed_price') {
+                    calcPrice = r.value;
+                } else if (r.method === 'percent_of_list' && mat && mat.listPrice > 0) {
+                    calcPrice = Math.round(mat.listPrice * (r.value / 100));
+                } else if (r.method === 'markup_on_cost' && mat && mat.costPrice > 0) {
+                    calcPrice = Math.round(mat.costPrice * (1 + (r.value / 100)));
+                }
+                return { rule: r, mat, calcPrice };
+            });
+    }, [rules, masterItemMap, isDiagnosticReady]);
+    const liveRulesCount = liveRulesList.length;
 
     // 資材マスターの高速索引と各不整合ルールの診断結果（理由・候補・自動修復対象かどうか）
     const orphanedDiagnostics = useMemo(() => {
@@ -244,7 +268,7 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
             const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(payload, null, 2));
             const a = document.createElement('a');
             a.setAttribute('href', dataStr);
-            a.setAttribute('download', `単価ルール控え_${new Date().toISOString().slice(0, 10)}.json`);
+            a.setAttribute('download', `単価ルール控え_${getTodayJSTString()}.json`);
             document.body.appendChild(a);
             a.click();
             a.remove();
@@ -316,6 +340,30 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
             }
         } catch (err: any) {
             alert(`紐付けに失敗しました: ${err?.message || '不明なエラー'}`);
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    const handleBulkDeleteAllOrphaned = async () => {
+        if (!isDiagnosticReady || orphanedRulesList.length === 0) return;
+        const ok = window.confirm(
+            `【不要な不整合単価ルールの一括削除】\n\n` +
+            `・削除対象（実在しない資材IDを指す古いルール）：${orphanedRulesList.length.toLocaleString()} 件\n` +
+            `・そのまま残す有効なルール：${liveRulesList.length.toLocaleString()} 件\n\n` +
+            `※ 削除の直前に、現在の全単価ルールのバックアップ控え（JSON）を自動でPCに保存します。\n` +
+            `不整合ルール ${orphanedRulesList.length.toLocaleString()} 件を一括削除してよろしいですか？`
+        );
+        if (!ok) return;
+
+        handleBackupPricingRulesJson();
+        setIsSaving(true);
+        try {
+            const deleted = await storage.bulkDeletePricingRules(orphanedRulesList.map(r => r.id));
+            alert(`✅ 不整合ルール ${deleted.toLocaleString()} 件を削除しました。\n有効な単価ルール ${liveRulesList.length.toLocaleString()} 件はそのまま保持されています。`);
+            if (view === 'orphaned') setView('list');
+        } catch (err: any) {
+            alert(`一括削除中にエラーが発生しました: ${err?.message || '不明なエラー'}`);
         } finally {
             setIsSaving(false);
         }
@@ -573,6 +621,160 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
         }
     };
 
+    if (view === 'live_rules') {
+        const countPercent = liveRulesList.filter(e => e.rule.method === 'percent_of_list').length;
+        const countMarkup = liveRulesList.filter(e => e.rule.method === 'markup_on_cost').length;
+        const countFixed = liveRulesList.filter(e => e.rule.method === 'fixed_price').length;
+
+        const customerCounts = new Map<string, number>();
+        liveRulesList.forEach(e => {
+            if (liveMethodFilter !== 'all' && e.rule.method !== liveMethodFilter) return;
+            const cn = e.rule.customerName || '(顧客名なし)';
+            customerCounts.set(cn, (customerCounts.get(cn) || 0) + 1);
+        });
+        const sortedCustomers = Array.from(customerCounts.entries()).sort((a, b) => b[1] - a[1]);
+
+        const filteredLive = liveRulesList.filter(e => {
+            if (liveMethodFilter !== 'all' && e.rule.method !== liveMethodFilter) return false;
+            if (liveCustomerFilter !== 'all' && (e.rule.customerName || '(顧客名なし)') !== liveCustomerFilter) return false;
+            if (liveSearchQuery.trim()) {
+                const q = normalizeForSearch(liveSearchQuery);
+                const s = normalizeForSearch(`${e.rule.customerName} ${e.rule.siteName || ''} ${e.mat?.name || e.rule.materialName || ''} ${e.mat?.category || e.rule.category || ''} ${e.mat?.model || e.rule.model || ''} ${e.mat?.dimensions || e.rule.dimensions || ''} ${e.mat?.manufacturer || ''}`);
+                if (!s.includes(q)) return false;
+            }
+            return true;
+        });
+
+        return (
+            <div className="fixed inset-0 bg-slate-900/50 z-[110] flex items-center justify-center p-4">
+                <div className="bg-white rounded-xl shadow-2xl w-full max-w-5xl overflow-hidden flex flex-col max-h-[90vh]">
+                    <div className="p-5 border-b flex justify-between items-center bg-emerald-50">
+                        <div className="flex items-center gap-3">
+                            <button onClick={() => setView('list')} disabled={isSaving} className="p-2 hover:bg-emerald-100 rounded-lg"><ArrowLeft size={20} /></button>
+                            <div>
+                                <h2 className="text-lg font-bold text-emerald-950">有効な単価ルール内訳 ({liveRulesList.length}件)</h2>
+                                <p className="text-xs text-emerald-700">いま実在資材に紐づいて効いている単価ルールです。会社別・方式別に中身を確認できます。</p>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button
+                                onClick={handleBackupPricingRulesJson}
+                                className="px-3 py-1.5 bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100 rounded-lg text-xs font-bold shadow-sm"
+                            >
+                                控え(JSON)を保存
+                            </button>
+                            <button onClick={onClose} disabled={isSaving}><X size={24} /></button>
+                        </div>
+                    </div>
+
+                    {/* 方式別タブ＋検索 */}
+                    <div className="px-5 py-3 bg-white border-b flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div className="flex flex-wrap gap-1.5">
+                            <button
+                                onClick={() => { setLiveMethodFilter('all'); setLiveCustomerFilter('all'); }}
+                                className={`px-3 py-1.5 rounded-lg font-bold ${liveMethodFilter === 'all' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
+                            >
+                                すべて ({liveRulesList.length})
+                            </button>
+                            <button
+                                onClick={() => { setLiveMethodFilter('percent_of_list'); setLiveCustomerFilter('all'); }}
+                                className={`px-3 py-1.5 rounded-lg font-bold ${liveMethodFilter === 'percent_of_list' ? 'bg-blue-600 text-white' : 'bg-blue-50 text-blue-700 hover:bg-blue-100'}`}
+                            >
+                                定価掛け率 ({countPercent})
+                            </button>
+                            <button
+                                onClick={() => { setLiveMethodFilter('markup_on_cost'); setLiveCustomerFilter('all'); }}
+                                className={`px-3 py-1.5 rounded-lg font-bold ${liveMethodFilter === 'markup_on_cost' ? 'bg-purple-600 text-white' : 'bg-purple-50 text-purple-700 hover:bg-purple-100'}`}
+                            >
+                                原価加算 ({countMarkup})
+                            </button>
+                            <button
+                                onClick={() => { setLiveMethodFilter('fixed_price'); setLiveCustomerFilter('all'); }}
+                                className={`px-3 py-1.5 rounded-lg font-bold ${liveMethodFilter === 'fixed_price' ? 'bg-emerald-600 text-white' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'}`}
+                            >
+                                固定単価 ({countFixed})
+                            </button>
+                        </div>
+                        <div className="relative w-64">
+                            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                            <input
+                                type="text"
+                                value={liveSearchQuery}
+                                onChange={e => setLiveSearchQuery(e.target.value)}
+                                placeholder="顧客・品名・型式で検索..."
+                                className="w-full pl-8 pr-3 py-1.5 border rounded-lg text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-400"
+                            />
+                        </div>
+                    </div>
+
+                    {/* 顧客別サマリーチップ */}
+                    <div className="px-5 py-2.5 bg-slate-50 border-b flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="text-[10px] font-black text-slate-400 uppercase mr-1">顧客別内訳:</span>
+                        <button
+                            onClick={() => setLiveCustomerFilter('all')}
+                            className={`px-2.5 py-1 rounded-full font-bold ${liveCustomerFilter === 'all' ? 'bg-slate-800 text-white' : 'bg-white border text-slate-600 hover:bg-slate-100'}`}
+                        >
+                            全顧客 ({sortedCustomers.length}社)
+                        </button>
+                        {sortedCustomers.map(([cName, cnt]) => (
+                            <button
+                                key={cName}
+                                onClick={() => setLiveCustomerFilter(liveCustomerFilter === cName ? 'all' : cName)}
+                                className={`px-2.5 py-1 rounded-full font-bold transition-colors ${liveCustomerFilter === cName ? 'bg-emerald-600 text-white' : 'bg-white border border-slate-200 text-slate-700 hover:bg-emerald-50'}`}
+                            >
+                                {cName} <span className="opacity-75">({cnt})</span>
+                            </button>
+                        ))}
+                    </div>
+
+                    {/* ルール一覧 */}
+                    <div className="flex-1 overflow-y-auto p-5 bg-slate-50/70 space-y-2.5">
+                        {filteredLive.map(({ rule, mat, calcPrice }) => {
+                            const methodBadge = rule.method === 'fixed_price'
+                                ? { label: `固定 ¥${rule.value.toLocaleString()}`, cls: 'bg-emerald-100 text-emerald-800' }
+                                : rule.method === 'percent_of_list'
+                                    ? { label: `定価の ${rule.value}%`, cls: 'bg-blue-100 text-blue-800' }
+                                    : { label: `原価 +${rule.value}%`, cls: 'bg-purple-100 text-purple-800' };
+                            return (
+                                <div key={rule.id} className="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className="text-xs font-black text-slate-900 bg-slate-100 px-2 py-0.5 rounded">{rule.customerName}</span>
+                                            <span className="text-[11px] font-bold text-slate-500">{rule.siteName ? `現場: ${rule.siteName}` : '全現場共通'}</span>
+                                            <span className={`text-[11px] font-black px-2 py-0.5 rounded ${methodBadge.cls}`}>{methodBadge.label}</span>
+                                        </div>
+                                        <div className="text-sm font-black text-slate-900">
+                                            {mat?.name || rule.materialName || '(品名なし)'}
+                                            <span className="ml-2 text-xs font-mono font-bold text-slate-500">
+                                                {[mat?.category || rule.category, mat?.model || rule.model, mat?.dimensions || rule.dimensions, mat?.manufacturer].filter(Boolean).join(' / ')}
+                                            </span>
+                                        </div>
+                                        {mat && (
+                                            <div className="text-[11px] text-slate-500 font-mono">
+                                                定価: ¥{(mat.listPrice || 0).toLocaleString()} / 仕入: ¥{(mat.costPrice || 0).toLocaleString()} / 標準売価: ¥{(mat.sellingPrice || 0).toLocaleString()}
+                                                <span className="ml-2 font-black text-emerald-700">→ 適用単価: ¥{calcPrice.toLocaleString()}</span>
+                                            </div>
+                                        )}
+                                    </div>
+                                    <button
+                                        onClick={() => handleDeleteOrphanedRule(rule)}
+                                        disabled={isSaving}
+                                        className="px-2.5 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-1 shrink-0"
+                                    >
+                                        <Trash2 size={13} /> 削除
+                                    </button>
+                                </div>
+                            );
+                        })}
+                        {filteredLive.length === 0 && (
+                            <div className="text-center py-12 text-slate-400 font-bold">条件に一致する有効な単価ルールはありません。</div>
+                        )}
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
     if (view === 'orphaned') {
         const filteredOrphaned = orphanedDiagnostics.filter(d => {
             if (orphanedFilter === 'auto_ready' && !d.canAutoRelink) return false;
@@ -605,10 +807,21 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
                         <div className="flex items-center gap-2">
                             <button
                                 onClick={handleBackupPricingRulesJson}
+                                disabled={isSaving}
                                 className="px-3 py-1.5 bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 rounded-lg text-xs font-bold shadow-sm"
                             >
                                 控え(JSON)を保存
                             </button>
+                            {orphanedRulesList.length > 0 && (
+                                <button
+                                    onClick={handleBulkDeleteAllOrphaned}
+                                    disabled={isSaving}
+                                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold shadow-sm flex items-center gap-1 disabled:opacity-40"
+                                >
+                                    {isSaving ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                                    不整合 {orphanedRulesList.length.toLocaleString()}件を一括削除
+                                </button>
+                            )}
                             <button onClick={onClose} disabled={isSaving}><X size={24} /></button>
                         </div>
                     </div>
@@ -812,14 +1025,23 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
                                     </p>
                                 </div>
                             </div>
-                            <div className="flex gap-2 shrink-0">
+                            <div className="flex flex-wrap gap-2 shrink-0 justify-end">
+                                {isDiagnosticReady && (
+                                    <button
+                                        onClick={() => setView('live_rules')}
+                                        disabled={isSaving}
+                                        className="px-3 py-2 rounded-lg text-xs font-bold bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50 transition-all shadow-sm disabled:opacity-40"
+                                    >
+                                        有効ルール内訳 ({liveRulesCount}件)
+                                    </button>
+                                )}
                                 {isDiagnosticReady && orphanedRulesCount > 0 && (
                                     <button
                                         onClick={() => setView('orphaned')}
                                         disabled={isSaving}
                                         className="px-3 py-2 rounded-lg text-xs font-bold bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 transition-all shadow-sm disabled:opacity-40"
                                     >
-                                        不整合一覧を確認
+                                        不整合一覧・整理
                                     </button>
                                 )}
                                 <button
