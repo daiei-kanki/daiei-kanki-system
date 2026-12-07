@@ -369,6 +369,51 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
         }
     };
 
+    const handleBulkDeletePercentLiveRules = async () => {
+        if (!isDiagnosticReady) return;
+        const targets = liveRulesList.filter(e => e.rule.method === 'percent_of_list');
+        if (targets.length === 0) return;
+        const fixedCount = liveRulesList.filter(e => e.rule.method === 'fixed_price').length;
+        const ok = window.confirm(
+            `【定価掛け率の単価ルールを一括削除】\n\n` +
+            `・削除対象（定価掛け率ルール）：${targets.length.toLocaleString()} 件\n` +
+            `・そのまま残す固定単価ルール：${fixedCount.toLocaleString()} 件\n\n` +
+            `※ 削除の直前に、現在の全単価ルールのバックアップ控え（JSON）を自動でPCに保存します。\n` +
+            `定価掛け率ルール ${targets.length.toLocaleString()} 件を一括削除してよろしいですか？`
+        );
+        if (!ok) return;
+
+        handleBackupPricingRulesJson();
+        setIsSaving(true);
+        try {
+            const deleted = await storage.bulkDeletePricingRules(targets.map(e => e.rule.id));
+            alert(`✅ 定価掛け率ルール ${deleted.toLocaleString()} 件を削除しました。\n固定単価ルール ${fixedCount.toLocaleString()} 件はそのまま保持されています。`);
+        } catch (err: any) {
+            alert(`一括削除中にエラーが発生しました: ${err?.message || '不明なエラー'}`);
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    const handleDeleteLiveRule = async (rule: PricingRule, mat?: MaterialItem | null) => {
+        const valText = rule.method === 'fixed_price' ? `固定 ¥${rule.value.toLocaleString()}` : (rule.method === 'percent_of_list' ? `定価の ${rule.value}%` : `原価+${rule.value}%`);
+        if (!window.confirm(
+            `「${rule.customerName}（${rule.siteName || '全現場共通'}）」の有効な単価ルールを削除してもよろしいですか？\n\n` +
+            `品名: ${mat?.name || rule.materialName || '(未設定)'} / 型式: ${mat?.model || rule.model || '(なし)'} / 寸法: ${mat?.dimensions || rule.dimensions || '(なし)'} (${valText})\n` +
+            `※この操作は取り消せません。`
+        )) {
+            return;
+        }
+        setIsSaving(true);
+        try {
+            await storage.deletePricingRule(rule.id);
+        } catch (err: any) {
+            alert(`削除に失敗しました: ${err?.message || '不明なエラー'}`);
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
     const handleDeleteOrphanedRule = async (rule: PricingRule) => {
         const valText = rule.method === 'fixed_price' ? `固定 ¥${rule.value.toLocaleString()}` : (rule.method === 'percent_of_list' ? `定価の ${rule.value}%` : `原価+${rule.value}%`);
         if (!window.confirm(
@@ -659,10 +704,20 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
                         <div className="flex items-center gap-2">
                             <button
                                 onClick={handleBackupPricingRulesJson}
-                                className="px-3 py-1.5 bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100 rounded-lg text-xs font-bold shadow-sm"
+                                disabled={isSaving}
+                                className="px-3 py-1.5 bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100 rounded-lg text-xs font-bold shadow-sm disabled:opacity-40"
                             >
                                 控え(JSON)を保存
                             </button>
+                            {countPercent > 0 && (
+                                <button
+                                    onClick={handleBulkDeletePercentLiveRules}
+                                    disabled={isSaving}
+                                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold shadow-sm flex items-center gap-1 disabled:opacity-40"
+                                >
+                                    <Trash2 size={14} /> {isSaving ? '削除中...' : `定価掛け率 ${countPercent.toLocaleString()}件を一括削除`}
+                                </button>
+                            )}
                             <button onClick={onClose} disabled={isSaving}><X size={24} /></button>
                         </div>
                     </div>
@@ -757,7 +812,7 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
                                         )}
                                     </div>
                                     <button
-                                        onClick={() => handleDeleteOrphanedRule(rule)}
+                                        onClick={() => handleDeleteLiveRule(rule, mat)}
                                         disabled={isSaving}
                                         className="px-2.5 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50 border border-rose-200 rounded-lg flex items-center gap-1 shrink-0"
                                     >
