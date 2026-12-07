@@ -1604,38 +1604,68 @@ export const SlipManager: React.FC<{
         setSelectedSuggestions(new Map());
     };
 
-    const lastCheckedCustomerRef = useRef<string>((defaultCustomer || '').trim());
-    const [recalcModal, setRecalcModal] = useState<{
-        reason: 'manual' | 'customer_change';
+    type RecalcRow = {
+        cartIndex: number;
+        itemId: string;
+        name: string;
+        model: string;
+        dimensions: string;
+        oldPrice: number;
+        newPrice: number;
+        isLocked: boolean;
+        isZeroMaster: boolean;
+        selected: boolean;
+    };
+    type RecalcReason = 'manual' | 'customer_change' | 'site_change' | 'save_check';
+
+    const makeRecalcScopeKey = (cust: string, site: string) =>
+        `${normalizeForSearch((cust || '').trim())}__${normalizeForSearch((site || '').trim())}`;
+
+    const lastCheckedScopeRef = useRef<string>(makeRecalcScopeKey(defaultCustomer || '', defaultSite || ''));
+    const maintainedScopeRef = useRef<Map<string, Set<string>>>(new Map());
+    const justPickedCustomerRef = useRef<boolean>(false);
+    const justPickedSiteRef = useRef<boolean>(false);
+    const hasCheckedInitialCartRef = useRef<boolean>(false);
+    const prevActiveModeRef = useRef<'sales' | 'return'>(activeMode);
+    const isRecalcModalOpenRef = useRef<boolean>(false);
+
+    const [recalcModal, setRecalcModalState] = useState<{
+        reason: RecalcReason;
         targetCustomer: string;
         targetSite: string;
-        rows: {
-            cartIndex: number;
-            itemId: string;
-            name: string;
-            model: string;
-            dimensions: string;
-            oldPrice: number;
-            newPrice: number;
-            isLocked: boolean;
-            selected: boolean;
-        }[];
+        rows: RecalcRow[];
     } | null>(null);
 
-    const openRecalcModal = useCallback((targetCust: string, targetSiteVal: string, reason: 'manual' | 'customer_change') => {
-        if (cart.length === 0 || activeMode === 'return' || editingSlipId || reslipToDeleteId) return;
-        const rows: {
-            cartIndex: number;
-            itemId: string;
-            name: string;
-            model: string;
-            dimensions: string;
-            oldPrice: number;
-            newPrice: number;
-            isLocked: boolean;
-            selected: boolean;
-        }[] = [];
+    const setRecalcModal = useCallback((
+        next:
+            | { reason: RecalcReason; targetCustomer: string; targetSite: string; rows: RecalcRow[] }
+            | null
+            | ((prev: { reason: RecalcReason; targetCustomer: string; targetSite: string; rows: RecalcRow[] } | null) => { reason: RecalcReason; targetCustomer: string; targetSite: string; rows: RecalcRow[] } | null)
+    ) => {
+        if (typeof next === 'function') {
+            setRecalcModalState(prev => {
+                const resolved = next(prev);
+                isRecalcModalOpenRef.current = Boolean(resolved);
+                return resolved;
+            });
+        } else {
+            isRecalcModalOpenRef.current = Boolean(next);
+            setRecalcModalState(next);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (cart.length === 0) {
+            maintainedScopeRef.current.clear();
+        }
+    }, [cart.length]);
+
+    const buildRecalcRows = useCallback((targetCust: string, targetSiteVal: string): RecalcRow[] => {
+        if (cart.length === 0 || activeMode !== 'sales' || editingSlipId || reslipToDeleteId) return [];
+        const rows: RecalcRow[] = [];
         cart.forEach((item, idx) => {
+            // 返品履歴由来の行は再計算対象に入れない
+            if ((item as any).historyMonth) return;
             const realId = (item as any).originalMaterialId || (item.id.includes('__') ? item.id.split('__')[0] : item.id);
             const master = masterItems.find(mi => mi.id === realId);
             if (!master) return;
@@ -1643,6 +1673,7 @@ export const SlipManager: React.FC<{
             const oldPrice = item.appliedPrice ?? 0;
             if (newPrice !== oldPrice) {
                 const isLocked = Boolean((item as any)._priceLocked);
+                const isZeroMaster = newPrice === 0 && oldPrice > 0;
                 rows.push({
                     cartIndex: idx,
                     itemId: item.id,
@@ -1652,10 +1683,37 @@ export const SlipManager: React.FC<{
                     oldPrice,
                     newPrice,
                     isLocked,
-                    selected: reason === 'manual' ? true : !isLocked
+                    isZeroMaster,
+                    // 手動・自動ともに見積/手打ち行と標準売価0円になる行は初期チェックなし
+                    selected: !isLocked && !isZeroMaster
                 });
             }
         });
+        return rows;
+    }, [cart, activeMode, editingSlipId, reslipToDeleteId, masterItems, pricingRules]);
+
+    const markRowsMaintained = useCallback((targetCust: string, targetSiteVal: string, itemIds: string[]) => {
+        const key = makeRecalcScopeKey(targetCust, targetSiteVal);
+        const existing = maintainedScopeRef.current.get(key) || new Set<string>();
+        itemIds.forEach(id => existing.add(id));
+        maintainedScopeRef.current.set(key, existing);
+    }, []);
+
+    const getUnverifiedUnlockedRows = useCallback((targetCust: string, targetSiteVal: string): RecalcRow[] | null => {
+        const rows = buildRecalcRows(targetCust, targetSiteVal);
+        if (rows.length === 0) return null;
+        const reviewedSet = maintainedScopeRef.current.get(makeRecalcScopeKey(targetCust, targetSiteVal));
+        const hasUnverifiedUnlocked = rows.some(r => !r.isLocked && !(reviewedSet?.has(r.itemId)));
+        if (!hasUnverifiedUnlocked) return null;
+        return rows.map(r => ({
+            ...r,
+            selected: r.selected && !(reviewedSet?.has(r.itemId))
+        }));
+    }, [buildRecalcRows]);
+
+    const openRecalcModal = useCallback((targetCust: string, targetSiteVal: string, reason: RecalcReason) => {
+        if (cart.length === 0 || activeMode !== 'sales' || editingSlipId || reslipToDeleteId) return;
+        const rows = buildRecalcRows(targetCust, targetSiteVal);
         if (rows.length === 0) {
             if (reason === 'manual') {
                 alert('現在の顧客・現場の単価ルールで変更される明細はありません。');
@@ -1668,36 +1726,96 @@ export const SlipManager: React.FC<{
             targetSite: targetSiteVal,
             rows
         });
-    }, [cart, activeMode, editingSlipId, reslipToDeleteId, masterItems, pricingRules]);
+    }, [cart.length, activeMode, editingSlipId, reslipToDeleteId, buildRecalcRows]);
 
     const handleRecalculateCartPrices = useCallback(() => {
         openRecalcModal(customerName, siteName, 'manual');
     }, [openRecalcModal, customerName, siteName]);
 
-    const handleApplyRecalcModal = useCallback(() => {
-        if (!recalcModal) return;
-        const selectedPriceMap = new Map<string, number>();
-        recalcModal.rows.forEach(r => {
-            if (r.selected) selectedPriceMap.set(r.itemId, r.newPrice);
-        });
-        if (selectedPriceMap.size > 0) {
-            onUpdateCart(prev => prev.map(item =>
-                selectedPriceMap.has(item.id)
-                    ? { ...item, appliedPrice: selectedPriceMap.get(item.id)! }
-                    : item
-            ));
+    const handleDismissRecalcModal = useCallback(() => {
+        if (recalcModal) {
+            markRowsMaintained(
+                recalcModal.targetCustomer,
+                recalcModal.targetSite,
+                recalcModal.rows.map(r => r.itemId)
+            );
         }
         setRecalcModal(null);
-    }, [recalcModal, onUpdateCart]);
+    }, [recalcModal, markRowsMaintained]);
 
-    const promptRecalcIfCustomerChanged = useCallback((nextCustomer: string) => {
-        const trimmed = nextCustomer.trim();
-        if (trimmed === lastCheckedCustomerRef.current) return;
-        lastCheckedCustomerRef.current = trimmed;
-        if (activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && trimmed) {
-            openRecalcModal(trimmed, siteName, 'customer_change');
+    const handleApplyRecalcModal = useCallback(() => {
+        if (!recalcModal) return;
+        const selectedRowMap = new Map<string, RecalcRow>();
+        recalcModal.rows.forEach(r => {
+            if (r.selected) selectedRowMap.set(r.itemId, r);
+        });
+        if (selectedRowMap.size > 0) {
+            onUpdateCart(prev => prev.map(item => {
+                const targetRow = selectedRowMap.get(item.id);
+                if (!targetRow) return item;
+                // 窓を開いた後に手動編集で単価が変わった・または新しくロックが付いた行は上書きしない
+                const currentPrice = item.appliedPrice ?? 0;
+                const currentlyLocked = Boolean((item as any)._priceLocked);
+                if (currentPrice !== targetRow.oldPrice) return item;
+                if (currentlyLocked && !targetRow.isLocked) return item;
+                return { ...item, appliedPrice: targetRow.newPrice, _priceLocked: false } as any;
+            }));
         }
-    }, [activeMode, editingSlipId, reslipToDeleteId, cart.length, siteName, openRecalcModal]);
+        markRowsMaintained(
+            recalcModal.targetCustomer,
+            recalcModal.targetSite,
+            recalcModal.rows.map(r => r.itemId)
+        );
+        setRecalcModal(null);
+    }, [recalcModal, onUpdateCart, markRowsMaintained]);
+
+    const promptRecalcIfScopeChanged = useCallback((nextCustomer: string, nextSite: string, reason: 'customer_change' | 'site_change') => {
+        const trimmedCust = nextCustomer.trim();
+        const trimmedSite = nextSite.trim();
+        const nextKey = makeRecalcScopeKey(trimmedCust, trimmedSite);
+        if (nextKey === lastCheckedScopeRef.current) return;
+        lastCheckedScopeRef.current = nextKey;
+        if (activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && trimmedCust) {
+            openRecalcModal(trimmedCust, trimmedSite, reason);
+        }
+    }, [activeMode, editingSlipId, reslipToDeleteId, cart.length, openRecalcModal]);
+
+    // 開いた時点で別顧客・別現場の未確認単価が残っている場合（資材管理側で顧客を替えて追加したケース等）に確認窓を出す
+    useEffect(() => {
+        if (hasCheckedInitialCartRef.current) return;
+        if (masterItems.length === 0) return;
+        hasCheckedInitialCartRef.current = true;
+        if (activeTab === 'create' && activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && customerName.trim()) {
+            const unverified = getUnverifiedUnlockedRows(customerName, siteName);
+            if (unverified && unverified.length > 0) {
+                lastCheckedScopeRef.current = makeRecalcScopeKey(customerName, siteName);
+                setRecalcModal({
+                    reason: 'customer_change',
+                    targetCustomer: customerName.trim(),
+                    targetSite: siteName.trim(),
+                    rows: unverified
+                });
+            }
+        }
+    }, [masterItems.length, activeTab, activeMode, editingSlipId, reslipToDeleteId, cart.length, customerName, siteName, getUnverifiedUnlockedRows]);
+
+    // 返品処理で顧客・現場を変更してから通常出庫へ戻した場合も単価差を確認する
+    useEffect(() => {
+        const prevMode = prevActiveModeRef.current;
+        prevActiveModeRef.current = activeMode;
+        if (prevMode === 'return' && activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && customerName.trim()) {
+            lastCheckedScopeRef.current = makeRecalcScopeKey(customerName, siteName);
+            const unverified = getUnverifiedUnlockedRows(customerName, siteName);
+            if (unverified && unverified.length > 0) {
+                setRecalcModal({
+                    reason: 'customer_change',
+                    targetCustomer: customerName.trim(),
+                    targetSite: siteName.trim(),
+                    rows: unverified
+                });
+            }
+        }
+    }, [activeMode, editingSlipId, reslipToDeleteId, cart.length, customerName, siteName, getUnverifiedUnlockedRows]);
 
     const handleManualAdd = useCallback(() => {
         const newItem: SlipItem = {
@@ -1782,12 +1900,27 @@ export const SlipManager: React.FC<{
     }, [onUpdateCart]);
 
     const handleSave = async () => {
-        if (isSaving || savingLockRef.current) return;
+        if (isSaving || savingLockRef.current || recalcModal || isRecalcModalOpenRef.current) return;
         if (!customerName || cart.length === 0 || !receivingPerson.trim()) {
             return alert("必須項目（顧客、受付担当）を入力してください。");
         }
         if (activeMode === 'return' && !siteName.trim()) {
             return alert("返品処理では現場名を必ず選択・入力してください。");
+        }
+
+        // No.116: 新規出庫保存時に、未確認かつロック無しの明細単価が現在の顧客・現場の単価と異なる場合は保存を止めて確認窓を出す
+        if (activeMode === 'sales' && !editingSlipId && !reslipToDeleteId) {
+            const unverifiedRows = getUnverifiedUnlockedRows(customerName, siteName);
+            if (unverifiedRows && unverifiedRows.length > 0) {
+                lastCheckedScopeRef.current = makeRecalcScopeKey(customerName, siteName);
+                setRecalcModal({
+                    reason: 'save_check',
+                    targetCustomer: customerName.trim(),
+                    targetSite: siteName.trim(),
+                    rows: unverifiedRows
+                });
+                return;
+            }
         }
 
         // F-10 / No.12: 仕入値（原価）無しの行がある場合は請求を行えないガード
@@ -2774,13 +2907,17 @@ export const SlipManager: React.FC<{
                                 <h3 className="font-black text-slate-900 text-base">
                                     {recalcModal.reason === 'customer_change'
                                         ? '顧客が変更されました — 単価を再計算しますか？'
-                                        : '単価の再計算確認'}
+                                        : recalcModal.reason === 'site_change'
+                                            ? '現場が変更されました — 単価を再計算しますか？'
+                                            : recalcModal.reason === 'save_check'
+                                                ? '保存前の単価確認 — 現在の顧客・現場の単価を反映しますか？'
+                                                : '単価の再計算確認'}
                                 </h3>
                                 <p className="text-xs text-slate-600 font-bold mt-0.5">
                                     対象: {recalcModal.targetCustomer || '未選択'} / 現場: {recalcModal.targetSite || '共通'}（変更候補 全 {recalcModal.rows.length} 件）
                                 </p>
                             </div>
-                            <button type="button" onClick={() => setRecalcModal(null)} className="p-2 hover:bg-slate-200 rounded-xl">
+                            <button type="button" onClick={handleDismissRecalcModal} className="p-2 hover:bg-slate-200 rounded-xl">
                                 <X size={18} />
                             </button>
                         </div>
@@ -2818,11 +2955,14 @@ export const SlipManager: React.FC<{
                                         className="w-4 h-4 rounded accent-blue-600 shrink-0"
                                     />
                                     <div className="flex-1 min-w-0">
-                                        <div className="flex items-center gap-2">
+                                        <div className="flex items-center gap-2 flex-wrap">
                                             <span className="text-[11px] font-mono text-slate-400">#{r.cartIndex + 1}</span>
                                             <span className="font-bold text-sm text-slate-900 truncate">{r.name}</span>
                                             {r.isLocked && (
                                                 <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 shrink-0">見積・手打ち</span>
+                                            )}
+                                            {r.isZeroMaster && (
+                                                <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 shrink-0">標準の売値なし</span>
                                             )}
                                         </div>
                                         {(r.model || r.dimensions) && (
@@ -2832,7 +2972,7 @@ export const SlipManager: React.FC<{
                                     <div className="text-right shrink-0 font-mono text-xs font-black">
                                         <span className="text-slate-400">¥{r.oldPrice.toLocaleString()}</span>
                                         <span className="mx-1.5 text-slate-300">→</span>
-                                        <span className="text-blue-700">¥{r.newPrice.toLocaleString()}</span>
+                                        <span className={r.isZeroMaster ? 'text-rose-600' : 'text-blue-700'}>¥{r.newPrice.toLocaleString()}</span>
                                     </div>
                                 </label>
                             ))}
@@ -2840,7 +2980,7 @@ export const SlipManager: React.FC<{
                         <div className="p-4 border-t bg-slate-50 flex gap-3">
                             <button
                                 type="button"
-                                onClick={() => setRecalcModal(null)}
+                                onClick={handleDismissRecalcModal}
                                 className="flex-1 py-3 rounded-2xl border bg-white font-black text-xs text-slate-600 hover:bg-slate-100"
                             >
                                 元の単価のまま維持（キャンセル）
@@ -3196,7 +3336,7 @@ export const SlipManager: React.FC<{
                             <div className="lg:col-span-2 space-y-4">
                                 <div className="bg-white p-8 rounded-[2.5rem] border shadow-sm space-y-6">
                                     <div className="grid grid-cols-2 gap-4">
-                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} onBlur={() => { setTimeout(() => { setShowSuggestions(false); promptRecalcIfCustomerChanged(customerName); }, 180); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onMouseDown={() => { setCustomerName(c.name); setShowSuggestions(false); promptRecalcIfCustomerChanged(c.name); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
+                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} onBlur={e => { setShowSuggestions(false); if (justPickedCustomerRef.current) { justPickedCustomerRef.current = false; return; } promptRecalcIfScopeChanged(e.target.value, siteName, 'customer_change'); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onMouseDown={() => { justPickedCustomerRef.current = true; setCustomerName(c.name); setShowSuggestions(false); promptRecalcIfScopeChanged(c.name, siteName, 'customer_change'); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
                                         <div className="relative">
                                             <label className={`text-[10px] font-black uppercase tracking-widest mb-1 block ${activeMode === 'return' ? 'text-rose-500' : 'text-slate-400'}`}>
                                                 現場名 {activeMode === 'return' && <span className="text-rose-500 normal-case font-bold">（返品時は必ず選択）</span>}
@@ -3207,7 +3347,14 @@ export const SlipManager: React.FC<{
                                                     value={siteName} 
                                                     onChange={e => { setSiteName(e.target.value); setShowSiteSuggestions(true); }} 
                                                     onFocus={() => setShowSiteSuggestions(true)}
-                                                    onBlur={() => setTimeout(() => setShowSiteSuggestions(false), 200)}
+                                                    onBlur={e => {
+                                                        setShowSiteSuggestions(false);
+                                                        if (justPickedSiteRef.current) {
+                                                            justPickedSiteRef.current = false;
+                                                            return;
+                                                        }
+                                                        promptRecalcIfScopeChanged(customerName, e.target.value, 'site_change');
+                                                    }}
                                                     className={`w-full pl-8 pr-4 py-3 bg-slate-50 border-2 rounded-2xl font-bold focus:outline-none transition-all ${activeMode === 'return' ? 'border-rose-200 focus:ring-2 focus:ring-rose-400 focus:border-rose-400' : 'border-slate-200 focus:ring-2 focus:ring-blue-500'}`}
                                                     placeholder={activeMode === 'return' ? "現場名を検索・選択..." : "一般・共通"} 
                                                 />
@@ -3233,7 +3380,12 @@ export const SlipManager: React.FC<{
                                                                 return (
                                                                     <div 
                                                                         key={s} 
-                                                                        onMouseDown={() => { setSiteName(s); setShowSiteSuggestions(false); }} 
+                                                                        onMouseDown={() => {
+                                                                            justPickedSiteRef.current = true;
+                                                                            setSiteName(s);
+                                                                            setShowSiteSuggestions(false);
+                                                                            promptRecalcIfScopeChanged(customerName, s, 'site_change');
+                                                                        }} 
                                                                         className="px-4 py-3 hover:bg-rose-50 cursor-pointer border-b border-slate-50 last:border-0 flex items-center justify-between"
                                                                     >
                                                                         <div className="flex items-center gap-2">

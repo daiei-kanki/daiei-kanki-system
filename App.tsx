@@ -1139,6 +1139,7 @@ const App: React.FC = () => {
                         });
                         setCart(converted);
                         setActiveCustomer(cust);
+                        setActiveSite(site || null);
                         setSlipInitialSite(site || null);
                         setSlipManagerInitialTab('create');
                         setSlipManagerOpen(true);
