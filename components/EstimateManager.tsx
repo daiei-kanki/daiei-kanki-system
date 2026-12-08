@@ -848,6 +848,13 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       alert('失注の見積はそのまま伝票へ変換できません。必要な場合は「見積中へ戻す」を実行してから変換してください。');
       return;
     }
+    const namedItems = (selectedEstimate.items || []).filter(i => (i.name || '').trim() !== '');
+    const validItems = namedItems.filter(i => (Number(i.quantity) || 0) > 0);
+    const zeroQtyCount = namedItems.length - validItems.length;
+    if (validItems.length === 0) {
+      alert('伝票へ連携できる明細がありません（品名が入力され、数量が1以上の行が必要です）。');
+      return;
+    }
     if (isEstimateExpired(selectedEstimate.validUntil)) {
       const okExpired = window.confirm(
         `⚠️ 有効期限切れの見積です（有効期限: ${selectedEstimate.validUntil}）\n\n` +
@@ -856,17 +863,20 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       );
       if (!okExpired) return;
     }
+    const zeroQtyNotice = zeroQtyCount > 0
+      ? `\n※数量が0以下の明細 ${zeroQtyCount} 件は除外し、${validItems.length} 件のみ伝票へ連携します。`
+      : '';
     const cartReplaceWarning = currentCartCount > 0
       ? `\n\n⚠️ 現在、伝票作成カートに ${currentCartCount} 件の明細が入っています。\n変換すると現在のカート内容は上書き（置換）されて消えます。`
       : '';
     if (window.confirm(
-      `この見積を「伝票変換済」として確定し、伝票作成カートへ連携しますか？\n` +
+      `この見積（${validItems.length} 件）を「伝票変換済」として確定し、伝票作成カートへ連携しますか？\n` +
       `※マスター未登録の資材は自動登録されません（必要に応じて伝票画面で1件ずつ登録できます）。` +
+      zeroQtyNotice +
       cartReplaceWarning
     )) {
       await storage.updateEstimate(selectedEstimate.id, { status: 'converted' });
       setSelectedEstimate(prev => prev ? { ...prev, status: 'converted' } : null);
-      const validItems = selectedEstimate.items.filter(i => i.name.trim() !== '');
       onConvertToSlip(validItems, selectedEstimate.customerName, selectedEstimate.constructionName);
       onClose();
     }
