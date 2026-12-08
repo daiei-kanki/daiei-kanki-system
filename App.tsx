@@ -21,7 +21,7 @@ import { generateMaterialsFromFile } from './services/geminiService';
 import { FEATURE_FLAGS, FEATURE_DISABLED_MESSAGES } from './config/featureFlags';
 import * as storage from './services/firebaseService';
 import { deduplicateMaterials } from './services/firebaseService';
-import { normalizeForSearch, filterAndSortItems, getAppliedPrice, getTodayJSTString } from './services/searchUtils';
+import { normalizeForSearch, filterAndSortItems, getAppliedPrice, getTodayJSTString, addDaysJSTString } from './services/searchUtils';
 import * as XLSX from 'xlsx';
 
 const App: React.FC = () => {
@@ -286,7 +286,7 @@ const App: React.FC = () => {
             const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(items, null, 2));
             const downloadAnchorNode = document.createElement('a');
             downloadAnchorNode.setAttribute("href", dataStr);
-            downloadAnchorNode.setAttribute("download", `daiei_kanki_backup_${new Date().toISOString().slice(0, 10)}.json`);
+            downloadAnchorNode.setAttribute("download", `daiei_kanki_backup_${getTodayJSTString()}.json`);
             document.body.appendChild(downloadAnchorNode);
             downloadAnchorNode.click();
             downloadAnchorNode.remove();
@@ -345,7 +345,7 @@ const App: React.FC = () => {
             }));
 
             const worksheet = XLSX.utils.json_to_sheet(exportData);
-            const fileName = `MaterialMaster_${new Date().toISOString().slice(0, 10)}.${format}`;
+            const fileName = `MaterialMaster_${getTodayJSTString()}.${format}`;
             if (format === 'csv') {
                 const csvStr = '\uFEFF' + XLSX.utils.sheet_to_csv(worksheet);
                 const blob = new Blob([csvStr], { type: 'text/csv;charset=utf-8;' });
@@ -878,9 +878,8 @@ const App: React.FC = () => {
                         }}
                         onCreateEstimate={async aiItems => {
                             const today = new Date();
-                            const valid = new Date(); valid.setDate(today.getDate() + 30);
                             const newEst: Omit<Estimate, 'id'> = {
-                                createdAt: Date.now(), date: getTodayJSTString(today), validUntil: getTodayJSTString(valid),
+                                createdAt: Date.now(), date: getTodayJSTString(today), validUntil: addDaysJSTString(30, today),
                                 customerName: activeCustomer || '（要確認）', constructionName: activeSite || '', 
                                 items: aiItems.map(i => {
                                     const master = items.find(mi => mi.id === i.id);

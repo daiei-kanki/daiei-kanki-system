@@ -12,6 +12,16 @@ const sharedJSTFormatter = new Intl.DateTimeFormat('ja-JP', {
     month: '2-digit',
     day: '2-digit'
 });
+const sharedJSTDateTimeFormatter = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+});
 
 /**
  * 日本時間(JST = UTC+9)の「YYYY-MM-DD」形式の日付文字列を取得します。
@@ -27,6 +37,30 @@ export const getTodayJSTString = (d: Date = new Date()): string => {
 
 export const getTodayJSTMonthString = (d: Date = new Date()): string => {
     return getTodayJSTString(d).slice(0, 7);
+};
+
+/**
+ * 日本時間(JST)基準で指定日数後(または前)の「YYYY-MM-DD」文字列を返します。
+ */
+export const addDaysJSTString = (days: number, d: Date = new Date()): string => {
+    return getTodayJSTString(new Date(d.getTime() + days * 24 * 60 * 60 * 1000));
+};
+
+/**
+ * 日本時間(JST)の年月日時分秒パーツを返します（伝票番号採番などブラウザのタイムゾーンに依存させない用途）。
+ */
+export const getJSTDateTimeParts = (d: Date = new Date()) => {
+    const parts = sharedJSTDateTimeFormatter.formatToParts(d);
+    const pick = (t: string, fb: string) => parts.find(p => p.type === t)?.value || fb;
+    const rawHour = pick('hour', '00');
+    return {
+        year: pick('year', '2026'),
+        month: pick('month', '01'),
+        day: pick('day', '01'),
+        hour: rawHour === '24' ? '00' : rawHour,
+        minute: pick('minute', '00'),
+        second: pick('second', '00')
+    };
 };
 
 const extractNaturalChunks = (s: string): (string | number)[] => {

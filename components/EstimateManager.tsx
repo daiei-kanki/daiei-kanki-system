@@ -4,7 +4,7 @@ import { Estimate, EstimateStatus, Customer, MaterialItem, SlipItem, AppSettings
 import { X, Printer, Search, FileText, Trash2, CheckCircle2, XCircle, Clock, ChevronRight, Loader2, Calendar, User, MapPin, Edit3, Plus, Minus, Save, RotateCcw, Camera, Sparkles, ShoppingCart, Mail, GripVertical } from 'lucide-react';
 import * as storage from '../services/firebaseService';
 import { parseOrderMemo } from '../services/geminiService';
-import { normalizeForSearch, filterAndSortItems, getTodayJSTString } from '../services/searchUtils';
+import { normalizeForSearch, filterAndSortItems, getTodayJSTString, addDaysJSTString } from '../services/searchUtils';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
 
 const DEFAULT_COMPANY_INFO: AppSettings = {
@@ -726,11 +726,10 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
 
   const handleNewEstimate = async () => {
     const today = new Date();
-    const valid = new Date(); valid.setDate(today.getDate() + 30);
     const newEst: Omit<Estimate, 'id'> = {
       createdAt: Date.now(),
       date: getTodayJSTString(today),
-      validUntil: getTodayJSTString(valid),
+      validUntil: addDaysJSTString(30, today),
       customerName: '新規顧客',
       constructionName: '',
       items: padItems([]),

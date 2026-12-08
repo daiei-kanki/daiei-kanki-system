@@ -154,7 +154,7 @@ export const MaterialPrintPage: React.FC<MaterialPrintPageProps> = ({ items = []
                                         {printMode === 'price' ? 'Price List' : 'Inventory Sheet'}
                                     </span>
                                     <span className="text-xs font-bold text-slate-500">
-                                        作成日: {new Date().toLocaleDateString('ja-JP')}
+                                        作成日: {new Date().toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo' })}
                                     </span>
                                 </div>
                             </div>
@@ -261,7 +261,7 @@ export const MaterialPrintPage: React.FC<MaterialPrintPageProps> = ({ items = []
                         <div className="mt-auto pt-6 border-t-2 border-slate-200 flex justify-between items-center text-[10px] font-bold text-slate-400 uppercase tracking-widest">
                             <div>Source: Antigravity Material Master Management System</div>
                             <div className="flex items-center gap-4">
-                                <span>Print: {new Date().toLocaleString('ja-JP')}</span>
+                                <span>Print: {new Date().toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })}</span>
                                 <span className="text-slate-900 border-l pl-4">Page {pageIdx + 1} / {pages.length}</span>
                             </div>
                         </div>
