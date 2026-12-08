@@ -78,12 +78,84 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
 
     const isNewDraft = Boolean(selectedOrder && !selectedOrder.id);
 
+    const safeNum = (val: unknown): number => {
+        if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+        if (typeof val === 'string' && val.trim() !== '') {
+            const n = parseFloat(val);
+            return Number.isFinite(n) ? n : 0;
+        }
+        return 0;
+    };
+
     const hasDraftContent = (order: PurchaseOrder | null) => {
         if (!order) return false;
         const hasSupplier = Boolean((order.supplierName || '').trim() && order.supplierName !== '新規仕入先');
-        const hasItems = order.items.some(i => Boolean(i.name?.trim() || i.model?.trim() || i.dimensions?.trim() || i.quantity || i.costPrice));
+        const hasItems = order.items.some(i => Boolean(i.name?.trim() || i.model?.trim() || i.dimensions?.trim() || safeNum(i.quantity) || safeNum(i.costPrice)));
         const hasNote = Boolean((order.note || '').trim());
         return hasSupplier || hasItems || hasNote;
+    };
+
+    const hasUnsavedChanges = (): boolean => {
+        if (!selectedOrder || !isEditing) return false;
+        if (isNewDraft) return hasDraftContent(selectedOrder);
+        const saved = orders.find(o => o.id === selectedOrder.id);
+        if (!saved) return true;
+        return (
+            (saved.supplierName || '') !== (selectedOrder.supplierName || '') ||
+            (saved.note || '') !== (selectedOrder.note || '') ||
+            (saved.orderDate || '') !== (selectedOrder.orderDate || '') ||
+            JSON.stringify(saved.items || []) !== JSON.stringify(selectedOrder.items || [])
+        );
+    };
+
+    const handleCancelEdit = () => {
+        if (!selectedOrder) {
+            setIsEditing(false);
+            return;
+        }
+        if (isNewDraft) {
+            if (hasDraftContent(selectedOrder) && !window.confirm('未保存の新規発注書を破棄しますか？')) return;
+            setSelectedOrder(null);
+            setIsEditing(false);
+            return;
+        }
+        if (hasUnsavedChanges() && !window.confirm('編集中の変更を破棄して元に戻しますか？')) {
+            return;
+        }
+        const saved = orders.find(o => o.id === selectedOrder.id);
+        if (saved) {
+            setSelectedOrder(saved);
+        }
+        setIsEditing(false);
+    };
+
+    const handleSelectOrder = (o: PurchaseOrder) => {
+        if (selectedOrder?.id === o.id && !isNewDraft) return;
+        if (isEditing && hasUnsavedChanges()) {
+            if (!window.confirm('編集中の内容は保存されていません。破棄して別の発注書を開きますか？')) return;
+        }
+        setSelectedOrder(o);
+        setIsEditing(false);
+    };
+
+    const handleDeleteOrder = async () => {
+        if (!selectedOrder || !selectedOrder.id) return;
+        if (!window.confirm('この発注書を削除しますか？')) return;
+        try {
+            await storage.deletePurchaseOrder(selectedOrder.id);
+            setSelectedOrder(null);
+            setIsEditing(false);
+        } catch (err) {
+            console.error('Delete PO Error:', err);
+            alert('発注書の削除中にエラーが発生しました。');
+        }
+    };
+
+    const handleCloseModal = () => {
+        if (isEditing && hasUnsavedChanges()) {
+            if (!window.confirm('編集中の内容は保存されていません。破棄して画面を閉じますか？')) return;
+        }
+        onClose();
     };
 
     const handleNewOrder = () => {
@@ -165,13 +237,19 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
     };
 
     const recalculate = (items: PurchaseOrderItem[]) => {
-        const total = items.reduce((s, i) => s + ((i.costPrice || 0) * (i.quantity || 0)), 0);
+        const sanitizedItems = items.map(i => {
+            const q = safeNum(i.quantity);
+            const c = safeNum(i.costPrice);
+            return { ...i, quantity: q, costPrice: c, appliedPrice: c };
+        });
+        const total = sanitizedItems.reduce((s, i) => s + Math.round(i.costPrice * i.quantity), 0);
+        const tax = Math.round(total * 0.1);
         setSelectedOrder(prev => prev ? {
             ...prev,
-            items,
+            items: sanitizedItems,
             totalAmount: total,
-            taxAmount: Math.round(total * 0.1),
-            grandTotal: Math.round(total * 1.1)
+            taxAmount: tax,
+            grandTotal: total + tax
         } : null);
     };
 
@@ -216,21 +294,32 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
 
         setIsSaving(true);
         try {
+            const sanitizedItems = selectedOrder.items.map(i => {
+                const q = safeNum(i.quantity);
+                const c = safeNum(i.costPrice);
+                return { ...i, quantity: q, costPrice: c, appliedPrice: c };
+            });
+            const total = sanitizedItems.reduce((s, i) => s + Math.round(i.costPrice * i.quantity), 0);
+            const tax = Math.round(total * 0.1);
+            const normalizedOrder: PurchaseOrder = {
+                ...selectedOrder,
+                supplierName: trimmedSupplier,
+                items: sanitizedItems,
+                totalAmount: total,
+                taxAmount: tax,
+                grandTotal: total + tax
+            };
+
             if (!selectedOrder.id) {
                 const { id: _unused, ...payload } = {
-                    ...selectedOrder,
-                    supplierName: trimmedSupplier,
+                    ...normalizedOrder,
                     createdAt: Date.now()
                 };
                 const newId = await storage.addPurchaseOrder(payload);
                 setSelectedOrder({ ...payload, id: newId });
             } else {
-                const updated: PurchaseOrder = {
-                    ...selectedOrder,
-                    supplierName: trimmedSupplier
-                };
-                await storage.updatePurchaseOrder(selectedOrder.id, updated);
-                setSelectedOrder(updated);
+                await storage.updatePurchaseOrder(selectedOrder.id, normalizedOrder);
+                setSelectedOrder(normalizedOrder);
             }
             setIsEditing(false);
         } catch (err) {
@@ -245,15 +334,15 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
         if (!selectedOrder) return;
         if (selectedOrder.status === 'received') return alert('既に完了しています');
 
-        const unregisteredItems = selectedOrder.items.filter(i => i.name && !i.id && i.quantity > 0);
+        const unregisteredItems = selectedOrder.items.filter(i => i.name && !i.id && safeNum(i.quantity) > 0);
         if (unregisteredItems.length > 0) {
             alert(`警告: ${unregisteredItems.length}件の商品がマスター未登録です。これらは在庫数に反映されません。`);
         }
 
         if (window.confirm('入荷完了として確定し、在庫数を自動更新しますか？')) {
             const itemsToReceive = selectedOrder.items
-                .filter(i => i.id && i.quantity > 0)
-                .map(i => ({ id: i.id, quantity: i.quantity }));
+                .filter(i => i.id && safeNum(i.quantity) > 0)
+                .map(i => ({ id: i.id, quantity: safeNum(i.quantity) }));
 
             if (itemsToReceive.length === 0) {
                 return alert('在庫更新対象の商品がありません（全てマスター未登録、または数量0回です）');
@@ -284,7 +373,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                             <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest mt-0.5">PURCHASE ORDER SYSTEM</p>
                         </div>
                     </div>
-                    <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-xl transition-all"><X size={28} /></button>
+                    <button onClick={handleCloseModal} className="p-2 hover:bg-slate-100 rounded-xl transition-all"><X size={28} /></button>
                 </div>
 
                 <style dangerouslySetInnerHTML={{
@@ -316,7 +405,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                             {filteredOrders.map(o => (
                                 <div
                                     key={o.id}
-                                    onClick={() => { setSelectedOrder(o); setIsEditing(false); }}
+                                    onClick={() => handleSelectOrder(o)}
                                     className={`p-4 rounded-2xl border transition-all cursor-pointer ${selectedOrder?.id === o.id ? 'bg-emerald-50 border-emerald-300 shadow-md' : 'bg-white hover:border-emerald-200 shadow-sm'}`}
                                 >
                                     <div className="flex justify-between items-start mb-2">
@@ -329,7 +418,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                     <h4 className="font-black text-slate-900 text-sm truncate">{o.supplierName}</h4>
                                     <div className="mt-3 flex justify-between items-end">
                                         <span className="text-[10px] text-slate-400 font-bold">{o.orderDate}</span>
-                                        <span className="text-sm font-black text-emerald-600 font-mono">¥{(o.grandTotal || 0).toLocaleString()}</span>
+                                        <span className="text-sm font-black text-emerald-600 font-mono">¥{safeNum(o.grandTotal).toLocaleString()}</span>
                                     </div>
                                 </div>
                             ))}
@@ -347,13 +436,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                             <>
                                                 <button onClick={handleSave} disabled={isSaving} className="bg-emerald-600 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg disabled:opacity-50"><Save size={18} /> {isSaving ? '保存中...' : '保存'}</button>
                                                 <button
-                                                    onClick={() => {
-                                                        if (isNewDraft) {
-                                                            if (hasDraftContent(selectedOrder) && !window.confirm('未保存の新規発注書を破棄しますか？')) return;
-                                                            setSelectedOrder(null);
-                                                        }
-                                                        setIsEditing(false);
-                                                    }}
+                                                    onClick={handleCancelEdit}
                                                     disabled={isSaving}
                                                     className="bg-slate-100 px-6 py-2 rounded-xl text-xs font-black disabled:opacity-50"
                                                 >
@@ -373,7 +456,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                     <div className="flex gap-2 text-slate-400">
                                         <button onClick={() => { setPreviewScale(1); setTimeout(() => window.print(), 100); }} className="p-2 hover:bg-slate-100 rounded-xl"><Printer size={24} /></button>
                                         {selectedOrder.id && (
-                                            <button onClick={() => { if (window.confirm('この発注書を削除しますか？')) storage.deletePurchaseOrder(selectedOrder.id); setSelectedOrder(null); }} className="p-2 hover:bg-rose-50 text-rose-500 rounded-xl"><Trash2 size={24} /></button>
+                                            <button onClick={handleDeleteOrder} className="p-2 hover:bg-rose-50 text-rose-500 rounded-xl"><Trash2 size={24} /></button>
                                         )}
                                     </div>
                                 </div>
@@ -412,11 +495,11 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                     <div className="mb-6 bg-slate-50 p-4 border-2 border-slate-900 flex justify-between items-center shadow-sm">
                                         <div>
                                             <span className="text-xs font-black text-slate-500 uppercase tracking-widest mr-4">御発注金額合計 (税込)</span>
-                                            <span className="text-4xl font-mono font-black text-slate-900">¥{(selectedOrder.grandTotal || 0).toLocaleString()}-</span>
+                                            <span className="text-4xl font-mono font-black text-slate-900">¥{safeNum(selectedOrder.grandTotal).toLocaleString()}-</span>
                                         </div>
                                         <div className="text-right text-[10px] font-bold text-slate-500">
-                                            税抜合計: ¥{(selectedOrder.totalAmount || 0).toLocaleString()}<br />
-                                            消費税(10%): ¥{(selectedOrder.taxAmount || 0).toLocaleString()}
+                                            税抜合計: ¥{safeNum(selectedOrder.totalAmount).toLocaleString()}<br />
+                                            消費税(10%): ¥{safeNum(selectedOrder.taxAmount).toLocaleString()}
                                         </div>
                                     </div>
 
@@ -435,7 +518,10 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                         <tbody>
                                             {Array.from({ length: 16 }).map((_, idx) => {
                                                 const item = selectedOrder.items[idx];
-                                                const amount = item ? ((item.costPrice || 0) * (item.quantity || 0)) : 0;
+                                                const safeQty = safeNum(item?.quantity);
+                                                const safeCost = safeNum(item?.costPrice);
+                                                const hasRowContent = Boolean(item && (item.name?.trim() || item.model?.trim() || item.dimensions?.trim() || safeQty > 0 || safeCost > 0));
+                                                const amount = hasRowContent ? Math.round(safeCost * safeQty) : 0;
                                                 return (
                                                     <tr key={idx} className={`${idx === 15 ? '' : 'border-b'} h-[10mm] border-slate-200 relative ${suggestionIdx === idx ? 'z-[100]' : ''}`}>
                                                         <td className="text-center border-r border-slate-900">{idx + 1}</td>
@@ -506,20 +592,40 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                                         </td>
                                                         <td className="px-2 text-right border-r border-slate-900 font-mono">
                                                             {isEditing ? (
-                                                                <input type="number" value={item?.quantity || ''} onChange={e => handleUpdateItem(idx, { quantity: parseFloat(e.target.value) })} className="w-full text-right bg-transparent border-none" />
+                                                                <input
+                                                                    type="number"
+                                                                    min="0"
+                                                                    value={item && Number.isFinite(item.quantity) && item.quantity !== 0 ? item.quantity : ''}
+                                                                    onChange={e => {
+                                                                        const raw = e.target.value;
+                                                                        const parsed = raw === '' ? 0 : parseFloat(raw);
+                                                                        handleUpdateItem(idx, { quantity: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0 });
+                                                                    }}
+                                                                    className="w-full text-right bg-transparent border-none"
+                                                                />
                                                             ) : (
-                                                                item?.quantity?.toLocaleString()
+                                                                hasRowContent ? safeQty.toLocaleString() : ''
                                                             )}
                                                         </td>
                                                         <td className="px-2 text-right border-r border-slate-900 font-mono">
                                                             {isEditing ? (
-                                                                <input type="number" value={item?.costPrice || ''} onChange={e => handleUpdateItem(idx, { costPrice: parseFloat(e.target.value) })} className="w-full text-right bg-transparent border-none" />
+                                                                <input
+                                                                    type="number"
+                                                                    min="0"
+                                                                    value={item && Number.isFinite(item.costPrice) && item.costPrice !== 0 ? item.costPrice : ''}
+                                                                    onChange={e => {
+                                                                        const raw = e.target.value;
+                                                                        const parsed = raw === '' ? 0 : parseFloat(raw);
+                                                                        handleUpdateItem(idx, { costPrice: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0 });
+                                                                    }}
+                                                                    className="w-full text-right bg-transparent border-none"
+                                                                />
                                                             ) : (
-                                                                item ? `¥${(item.costPrice || 0).toLocaleString()}` : ''
+                                                                hasRowContent ? `¥${safeCost.toLocaleString()}` : ''
                                                             )}
                                                         </td>
                                                         <td className="px-2 text-right font-mono font-bold">
-                                                            {item ? `¥${amount.toLocaleString()}` : ''}
+                                                            {hasRowContent ? `¥${amount.toLocaleString()}` : ''}
                                                         </td>
                                                     </tr>
                                                 );
