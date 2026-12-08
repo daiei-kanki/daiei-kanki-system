@@ -943,13 +943,16 @@ const CartItemRow = React.memo(({
                             <div className="flex flex-col items-center -space-y-0.5 mb-1 text-[9px] font-black tracking-tighter">
                                 <div className="text-slate-400">標準: ¥{(item.sellingPrice || 0).toLocaleString()}</div>
                                 {item.listPrice > 0 && <div className="text-slate-300">定価: ¥{item.listPrice.toLocaleString()}</div>}
+                                {(item.appliedPrice ?? 0) <= 0 && !(item.name || '').includes('【調整品目】') && (
+                                    <div className="text-rose-600 bg-rose-100 border border-rose-200 px-1.5 py-0.5 rounded mt-0.5">⚠️ 単価 ¥0（未設定）</div>
+                                )}
                             </div>
                             <input
                                 type="number"
                                 value={item.appliedPrice || 0}
                                 onChange={e => onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, appliedPrice: parseInt(e.target.value) || 0, _priceLocked: true } as any : pi))}
                                 onWheel={e => (e.target as HTMLElement).blur()}
-                                className="w-full py-2 border rounded-xl text-center font-black bg-slate-50 outline-none text-emerald-600 focus:ring-2 focus:ring-emerald-500 no-spin-buttons"
+                                className={`w-full py-2 border rounded-xl text-center font-black outline-none focus:ring-2 no-spin-buttons ${(item.appliedPrice ?? 0) <= 0 && !(item.name || '').includes('【調整品目】') ? 'border-rose-400 bg-rose-50 text-rose-700 focus:ring-rose-400' : 'bg-slate-50 text-emerald-600 focus:ring-emerald-500'}`}
                             />
                             <div className="flex items-center gap-1 mt-1">
                                 <button 
@@ -1565,6 +1568,15 @@ export const SlipManager: React.FC<{
         const price = activeMode === 'return'
             ? (item.historyMonth ? (item.appliedPrice ?? item.sellingPrice ?? 0) : getAppliedPrice(item, customerName, siteName, pricingRules))
             : getAppliedPrice(item, customerName, siteName, pricingRules);
+        if (activeMode === 'sales' && (price ?? 0) <= 0 && !(item.name || '').includes('【調整品目】')) {
+            const spec = [item.model, item.dimensions].filter(Boolean).join(' ');
+            const ok = window.confirm(
+                `⚠️ 売値が未設定（¥0）の資材です。\n\n` +
+                `品名: ${item.name}${spec ? ` (${spec})` : ''}\n` +
+                `※ このまま追加すると単価 ¥0 になります。カートへ追加して単価を手入力しますか？`
+            );
+            if (!ok) return;
+        }
         const itemToAdd = activeMode === 'return' 
             ? { ...item, quantity: 0, deliveredQuantity: 0, appliedPrice: price }
             : { ...item, quantity: 0, appliedPrice: price, deliveredQuantity: 0 };
@@ -1596,6 +1608,17 @@ export const SlipManager: React.FC<{
                 ? { ...item, quantity: 0, deliveredQuantity: 0, appliedPrice: price }
                 : { ...item, quantity: 0, appliedPrice: price, deliveredQuantity: 0 };
         });
+        if (activeMode === 'sales') {
+            const zeroItems = itemsToAdd.filter(it => (it.appliedPrice ?? 0) <= 0 && !(it.name || '').includes('【調整品目】'));
+            if (zeroItems.length > 0) {
+                const detail = zeroItems.slice(0, 15).map(it => `・${it.name}${it.model ? ` (${it.model})` : ''}`).join('\n') + (zeroItems.length > 15 ? `\n…他 ${zeroItems.length - 15} 件` : '');
+                const ok = window.confirm(
+                    `⚠️ 売値が未設定（¥0）の資材が ${zeroItems.length} 件含まれています。\n\n${detail}\n\n` +
+                    `このままカートへ追加して単価を手入力しますか？`
+                );
+                if (!ok) return;
+            }
+        }
         onUpdateCart(prev => [...prev, ...itemsToAdd.map(it => {
             const baseItemId = it.originalMaterialId || (it.id && !String(it.id).startsWith('hist__') ? String(it.id).split('__')[0] : (masterItems.find(m => m.name === it.name && (m.model || '') === (it.model || '') && (m.dimensions || '') === (it.dimensions || ''))?.id || generateId()));
             return { ...it, _isNewRow: true, originalMaterialId: baseItemId, id: `${baseItemId}__${generateId()}` } as any;
@@ -1962,6 +1985,23 @@ export const SlipManager: React.FC<{
             const names = missingCostItems.map(i => i.name || '名称未設定').join(', ');
             return alert(`⚠️ 請求発行ガード（No.12）: 以下の明細に仕入値（原価）が設定されていません。仕入値を入力してください。\n対象: ${names}`);
         }
+
+        // No.32: 売値ゼロ/空の資材が警告なく ¥0 で保存・請求へ進むのを防ぐ
+        if (activeMode === 'sales') {
+            const zeroPriceRows = cart.filter(i => (i.appliedPrice ?? 0) <= 0 && !(i.name || '').includes('【調整品目】'));
+            if (zeroPriceRows.length > 0) {
+                const detail = zeroPriceRows.slice(0, 15).map(i => {
+                    const spec = [i.model, i.dimensions].filter(Boolean).join(' ');
+                    return `・${i.name || '(名称未設定)'}${spec ? ` (${spec})` : ''} — 数量: ${i.quantity} / 単価: ¥${(i.appliedPrice ?? 0).toLocaleString()}`;
+                }).join('\n') + (zeroPriceRows.length > 15 ? `\n…他 ${zeroPriceRows.length - 15} 件` : '');
+                const ok = window.confirm(
+                    `⚠️ 単価が 0円以下 の明細が ${zeroPriceRows.length} 件含まれています（タダ渡し防止）。\n\n` +
+                    `${detail}\n\n` +
+                    `単価を入力し直す場合は「キャンセル」を押してください。\n無償・先売上済などで本当に ¥0 のまま保存してよろしいですか？`
+                );
+                if (!ok) return;
+            }
+        }
         savingLockRef.current = true;
         setIsSaving(true);
         try {
@@ -2261,6 +2301,25 @@ export const SlipManager: React.FC<{
             return;
         }
 
+        // No.32: 出庫実数があるのに単価が0円以下の明細がある場合、仮納品書（請求元）確定前に必ず止めて警告する
+        const zeroPriceDeliveryRows = confirmingOutbound.items
+            .map((i, idx) => ({ item: i, actual: actualQuantities[`${i.id}-${idx}`] ?? i.quantity }))
+            .filter(({ item, actual }) => actual > 0 && (item.appliedPrice ?? 0) <= 0 && !(item.name || '').includes('【調整品目】'));
+        if (zeroPriceDeliveryRows.length > 0) {
+            const detail = zeroPriceDeliveryRows.slice(0, 15).map(({ item, actual }) => {
+                const spec = [item.model, item.dimensions].filter(Boolean).join(' ');
+                return `・${item.name || '(名称未設定)'}${spec ? ` (${spec})` : ''} — 出庫数: ${actual} / 単価: ¥${(item.appliedPrice ?? 0).toLocaleString()}`;
+            }).join('\n') + (zeroPriceDeliveryRows.length > 15 ? `\n…他 ${zeroPriceDeliveryRows.length - 15} 件` : '');
+            const ok = window.confirm(
+                `⚠️ タダ渡し防止アラート：実出庫数があるのに単価が 0円以下 の明細が ${zeroPriceDeliveryRows.length} 件あります！\n\n` +
+                `${detail}\n\n` +
+                `このまま確定すると ¥0 で仮納品書・請求書に載ります。\n` +
+                `単価を入れ直す場合は「キャンセル」を押し、出庫待ちの編集（鉛筆アイコン）から単価を入力してください。\n` +
+                `無償・先売上済などで本当に ¥0 のまま確定してよろしいですか？`
+            );
+            if (!ok) return;
+        }
+
         savingLockRef.current = true;
         setIsSaving(true);
         try {
@@ -2418,6 +2477,7 @@ export const SlipManager: React.FC<{
 
         const siteItemsMap = new Map<string, Map<string, SlipItem & { sourceSlipNo?: string }>>();
         const siteTotals = new Map<string, number>();
+        const zeroInvoiceLines: string[] = [];
 
         validSlips.forEach(s => {
             const currentSKey = formatSiteName(s.constructionName);
@@ -2436,6 +2496,9 @@ export const SlipManager: React.FC<{
                 const price = i.appliedPrice || 0;
 
                 const isReturning = s.type === 'return' || qty < 0;
+                if (!isReturning && qty > 0 && price <= 0 && !(i.name || '').includes('【調整品目】')) {
+                    zeroInvoiceLines.push(`・[${currentSKey}] ${s.slipNumber || ''} ${i.name || '(名称未設定)'}（数量: ${qty} / 単価: ¥${price.toLocaleString()}）`);
+                }
                 
                 // 集計用キー：日付、伝票番号、種別、品名、メーカー、型式、寸法、単価を全て含めて厳密に区別
                 // 寸法や型式の僅かな違い（スペースの有無など）で合算されないよう正規化
@@ -2468,6 +2531,17 @@ export const SlipManager: React.FC<{
         });
 
         if (siteItemsMap.size === 0) return alert("対象期間内に確定済みのデータが存在しません。");
+
+        // No.32: 請求対象明細に数量あり・単価0円以下の行が含まれる場合は請求発行前に警告して確認を取る
+        if (zeroInvoiceLines.length > 0) {
+            const detail = zeroInvoiceLines.slice(0, 15).join('\n') + (zeroInvoiceLines.length > 15 ? `\n…他 ${zeroInvoiceLines.length - 15} 件` : '');
+            const ok = window.confirm(
+                `⚠️ 請求書に単価 ¥0 以下の明細が ${zeroInvoiceLines.length} 件含まれています（タダ渡し防止）。\n\n` +
+                `${detail}\n\n` +
+                `伝票の単価を修正する場合は「キャンセル」を押してください。\nこのまま ¥0 の明細を含めて請求書を発行してよろしいですか？`
+            );
+            if (!ok) return;
+        }
 
         const allDocs: Slip[] = [];
         const siteEntries = Array.from(siteTotals.entries());
@@ -3074,8 +3148,13 @@ export const SlipManager: React.FC<{
                                     return (
                                         <tr key={key} className={isOver || isNegative ? 'bg-rose-50/30' : ''}>
                                             <td className="py-3">
-                                                <div className="font-bold">{i.name}</div>
-                                                <div className="text-xs text-slate-600 font-bold font-mono tracking-tight">{i.model} {i.dimensions}</div>
+                                                <div className="font-bold flex items-center gap-2 flex-wrap">
+                                                    <span>{i.name}</span>
+                                                    {(i.appliedPrice ?? 0) <= 0 && !(i.name || '').includes('【調整品目】') && (
+                                                        <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200">⚠️ 単価 ¥0</span>
+                                                    )}
+                                                </div>
+                                                <div className="text-xs text-slate-600 font-bold font-mono tracking-tight">{i.model} {i.dimensions} <span className="text-slate-400 ml-1">(単価: ¥{(i.appliedPrice ?? 0).toLocaleString()})</span></div>
                                             </td>
                                             <td className="text-center font-bold text-slate-400">{i.quantity}</td>
                                             <td>

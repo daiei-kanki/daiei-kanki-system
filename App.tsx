@@ -941,6 +941,15 @@ const App: React.FC = () => {
                                 onCustomerChange={(name) => { setActiveCustomer(name); setActiveSite(null); }} onSiteChange={setActiveSite}
                                 onEdit={item => { setEditingItem(item); setIsFormOpen(true); }} onDelete={id => window.confirm('削除しますか？') && storage.deleteMaterial(id)}
                                 onAddToSlip={(item, price) => {
+                                    if ((price ?? 0) <= 0 && !(item.name || '').includes('【調整品目】')) {
+                                        const spec = [item.model, item.dimensions].filter(Boolean).join(' ');
+                                        const ok = window.confirm(
+                                            `⚠️ 売値が未設定（¥0）の資材です。\n\n` +
+                                            `品名: ${item.name}${spec ? ` (${spec})` : ''}\n` +
+                                            `※ このまま伝票に入れると単価 ¥0 になります。伝票へ追加して単価を手入力しますか？`
+                                        );
+                                        if (!ok) return;
+                                    }
                                     const rowUid = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
                                     setCart(p => [...p, { ...item, originalMaterialId: item.id, id: `${item.id}__${rowUid}`, quantity: 0, deliveredQuantity: 0, appliedPrice: price, _isNewRow: true } as any]);
                                     setSlipInitialSite(activeSite || null);

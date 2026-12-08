@@ -259,23 +259,62 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
             return;
         }
 
-        if (!window.confirm(`【ご注意】選択した${selectedIds.size}件のマスター標準価格を上書き更新します。よろしいですか？`)) return;
-        const updates = items.filter(i => selectedIds.has(i.id)).map(item => {
-            let updateData: Partial<MaterialItem> = {};
-            if (calcType === 'fixed') updateData.sellingPrice = rate;
-            else if (calcType === 'list_selling_rate' && item.listPrice > 0) updateData.sellingPrice = Math.round(item.listPrice * (rate / 100));
-            else if (calcType === 'list_cost_rate' && item.listPrice > 0) updateData.costPrice = Math.round(item.listPrice * (rate / 100));
-            else if (calcType === 'cost_markup' && item.costPrice > 0) updateData.sellingPrice = Math.round(item.costPrice * (1 + (rate / 100)));
-            else if (calcType === 'cost_rate' && item.costPrice > 0 && rate < 100) updateData.sellingPrice = Math.round(item.costPrice / (1 - (rate / 100)));
-            return Object.keys(updateData).length > 0 ? { id: item.id, data: updateData } : null;
-        }).filter(Boolean) as { id: string; data: Partial<MaterialItem> }[];
-
-        if (updates.length > 0) {
-            setIsProcessing(true);
-            try { await onBulkUpdate(updates); } finally { setIsProcessing(false); }
-        } else {
-            alert("更新対象の資材がありません");
+        // No.32: マスター標準価格の一括更新でも 0円以下・マイナスの誤設定を入口でブロックする
+        if (calcType === 'fixed' && rate <= 0) {
+            return alert('エラー: マスター標準売価に0円以下の金額は一括設定できません。');
         }
+        if ((calcType === 'list_selling_rate' || calcType === 'list_cost_rate') && rate <= 0) {
+            return alert('エラー: 定価掛け率に0%以下の値は一括設定できません。');
+        }
+        if (calcType === 'cost_markup' && rate <= -100) {
+            return alert('エラー: 売価が0円以下になる原価加算率は一括設定できません。');
+        }
+        if (calcType === 'cost_rate' && (rate >= 100 || rate <= -100)) {
+            return alert('エラー: 利益率は -100%超〜100%未満の範囲で指定してください。');
+        }
+
+        const selectedList = items.filter(i => selectedIds.has(i.id));
+        const blockedStdReasons: string[] = [];
+        const updates: { id: string; data: Partial<MaterialItem> }[] = [];
+        selectedList.forEach(item => {
+            const spec = [item.model, item.dimensions].filter(Boolean).join(' ');
+            const label = `${item.name}${spec ? ` (${spec})` : ''}`;
+            const updateData: Partial<MaterialItem> = {};
+            if (calcType === 'fixed') {
+                updateData.sellingPrice = Math.round(rate);
+            } else if (calcType === 'list_selling_rate' && item.listPrice > 0) {
+                const v = Math.round(item.listPrice * (rate / 100));
+                if (v <= 0) blockedStdReasons.push(`・${label}: 算出売価が0円以下（定価 ¥${item.listPrice.toLocaleString()} × ${rate}%）`);
+                else updateData.sellingPrice = v;
+            } else if (calcType === 'list_cost_rate' && item.listPrice > 0) {
+                const v = Math.round(item.listPrice * (rate / 100));
+                if (v <= 0) blockedStdReasons.push(`・${label}: 算出仕入値が0円以下（定価 ¥${item.listPrice.toLocaleString()} × ${rate}%）`);
+                else updateData.costPrice = v;
+            } else if (calcType === 'cost_markup' && item.costPrice > 0) {
+                const v = Math.round(item.costPrice * (1 + (rate / 100)));
+                if (v <= 0) blockedStdReasons.push(`・${label}: 算出売価が0円以下（仕入 ¥${item.costPrice.toLocaleString()}）`);
+                else updateData.sellingPrice = v;
+            } else if (calcType === 'cost_rate' && item.costPrice > 0 && rate < 100) {
+                const v = Math.round(item.costPrice / (1 - (rate / 100)));
+                if (!Number.isFinite(v) || v <= 0) blockedStdReasons.push(`・${label}: 算出売価が0円以下（仕入 ¥${item.costPrice.toLocaleString()}）`);
+                else updateData.sellingPrice = v;
+            }
+            if (Object.keys(updateData).length > 0) {
+                updates.push({ id: item.id, data: updateData });
+            }
+        });
+
+        if (blockedStdReasons.length > 0) {
+            const detail = blockedStdReasons.slice(0, 15).join('\n') + (blockedStdReasons.length > 15 ? `\n…他 ${blockedStdReasons.length - 15} 件` : '');
+            return alert(`エラー: 計算結果が0円以下になる資材が ${blockedStdReasons.length} 件含まれているため、標準価格の一括更新を中止しました。\n\n${detail}`);
+        }
+        if (updates.length === 0) {
+            return alert("更新対象の資材がありません（定価または仕入値が0円の資材は対象外です）");
+        }
+        if (!window.confirm(`【ご注意】選択した${updates.length}件のマスター標準価格を上書き更新します。よろしいですか？`)) return;
+
+        setIsProcessing(true);
+        try { await onBulkUpdate(updates); } finally { setIsProcessing(false); }
     };
 
     const getPriceLabel = () => {
