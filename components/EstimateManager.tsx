@@ -7,18 +7,17 @@ import { parseOrderMemo } from '../services/geminiService';
 import { normalizeForSearch, filterAndSortItems, getTodayJSTString, addDaysJSTString } from '../services/searchUtils';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
 
-const DEFAULT_COMPANY_INFO: AppSettings = {
-  companyName: "大栄管機株式会社",
-  postalCode: "〒080-0048",
-  address: "北海道帯広市西18条北1丁目1-14",
-  phone: "0155-35-6815",
-  fax: "0155-36-2661",
-  email: "daieikanki@f1.octv.ne.jp",
-  invoiceNumber: "T8460101000829",
+// No.105: 設定読込失敗時に古い口座番号やメールを誤印字しないよう、予備の会社情報・口座番号はハードコードしない
+const EMPTY_COMPANY_INFO: AppSettings = {
+  companyName: "",
+  postalCode: "",
+  address: "",
+  phone: "",
+  fax: "",
+  email: "",
+  invoiceNumber: "",
   categories: [],
-  banks: [
-    { bankName: "帯広信用金庫", branchName: "西支店", accountType: "当座", accountNumber: "005322", accountHolder: "大栄管機(株)" },
-  ]
+  banks: []
 };
 
 const ESTIMATE_STATUS_META: Record<EstimateStatus, { label: string; cls: string }> = {
@@ -72,7 +71,7 @@ const EstimateCoverPage = ({ estimate, isEditing, onUpdateMeta, pageTotals, sett
   pageTotals: { page: number; total: number }[],
   settings: AppSettings | null
 }) => {
-  const info = settings || DEFAULT_COMPANY_INFO;
+  const info = settings || EMPTY_COMPANY_INFO;
   const computedTotal = pageTotals.reduce((s, p) => s + p.total, 0);
   const displayTotal = computedTotal > 0 || (estimate.items || []).length > 0 ? computedTotal : Math.round(estimate.totalAmount || 0);
   const displayTax = Math.round(displayTotal * 0.1);
@@ -124,9 +123,12 @@ const EstimateCoverPage = ({ estimate, isEditing, onUpdateMeta, pageTotals, sett
           </div>
           <div className="w-[40%] text-right text-[10px] flex flex-col items-end gap-3">
             <div className="text-right leading-relaxed">
-              <h3 className="text-sm font-bold mb-1">{info.companyName}</h3>
-              <p>{info.postalCode} {info.address}</p>
-              <p className="mt-1 font-bold">TEL: {info.phone}</p>
+              {!settings && (
+                <p className="text-[9px] text-rose-600 font-bold no-print">※会社設定が未読込のため印字を控えています</p>
+              )}
+              {info.companyName && <h3 className="text-sm font-bold mb-1">{info.companyName}</h3>}
+              {(info.postalCode || info.address) && <p>{info.postalCode} {info.address}</p>}
+              {info.phone && <p className="mt-1 font-bold">TEL: {info.phone}</p>}
               <div className="flex justify-end gap-1 mt-1 font-bold">
                 <span>担当:</span>
                 {isEditing ? (

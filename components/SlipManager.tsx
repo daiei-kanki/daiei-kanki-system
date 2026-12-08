@@ -10,18 +10,17 @@ import { parseReturnMemo } from '../services/geminiService';
 
 import { AppSettings } from '../types';
 
-const DEFAULT_COMPANY_INFO: AppSettings = {
-    companyName: "大栄管機株式会社",
-    postalCode: "〒080-0048",
-    address: "北海道帯広市西18条北1丁目1-14",
-    phone: "0155-35-6815",
-    fax: "0155-36-2661",
-    email: "daieikanki@f1.octv.ne.jp",
-    invoiceNumber: "T8460101000829",
+// No.105: 設定読込失敗時に古い口座番号やメールを誤印字しないよう、予備の会社情報・口座番号はハードコードしない
+const EMPTY_COMPANY_INFO: AppSettings = {
+    companyName: "",
+    postalCode: "",
+    address: "",
+    phone: "",
+    fax: "",
+    email: "",
+    invoiceNumber: "",
     categories: [],
-    banks: [
-        { bankName: "帯広信用金庫", branchName: "西支店", accountType: "当座", accountNumber: "005322", accountHolder: "大栄管機(株)" },
-    ]
+    banks: []
 };
 
 const generateId = () => {
@@ -202,7 +201,7 @@ const SlipPage: React.FC<{
     pricingRules?: PricingRule[];
     onUpdateSlip?: (updates: Partial<Slip>) => void;
 }> = ({ slip, pageNum = 1, totalPages = 1, forceDisplayPrice = false, settings, pricingRules = [], onUpdateSlip }) => {
-    const info = settings || DEFAULT_COMPANY_INFO;
+    const info = settings || EMPTY_COMPANY_INFO;
     const isReturn = slip.type === 'return' || (slip.items && slip.items.some(i => (i.deliveredQuantity ?? i.quantity) < 0));
     const isCover = slip.type === 'cover';
 
@@ -256,10 +255,19 @@ const SlipPage: React.FC<{
                         </div>
                         <div className="flex gap-4 items-start text-right text-[10px]">
                             <div>
-                                <h3 className="text-base font-bold mb-0.5">{info.companyName}</h3>
-                                <p>{info.postalCode} {info.address}</p>
-                                <p className="mt-1 font-bold">TEL: {info.phone} / FAX: {info.fax}</p>
-                                <p className="font-bold">登録番号: {info.invoiceNumber}</p>
+                                {!settings && (
+                                    <p className="text-[9px] text-rose-600 font-bold no-print">※会社設定が未読込のため印字を控えています</p>
+                                )}
+                                {info.companyName && <h3 className="text-base font-bold mb-0.5">{info.companyName}</h3>}
+                                {(info.postalCode || info.address) && <p>{info.postalCode} {info.address}</p>}
+                                {(info.phone || info.fax) && (
+                                    <p className="mt-1 font-bold">
+                                        {info.phone ? `TEL: ${info.phone}` : ''}
+                                        {info.phone && info.fax ? ' / ' : ''}
+                                        {info.fax ? `FAX: ${info.fax}` : ''}
+                                    </p>
+                                )}
+                                {info.invoiceNumber && <p className="font-bold">登録番号: {info.invoiceNumber}</p>}
                                 <div className="mt-1 flex flex-col items-end gap-0.5">
                                     <div className="text-slate-600 flex items-center justify-end gap-2 text-[10px] font-bold">
                                         <span>受注日:</span>
@@ -400,16 +408,22 @@ const SlipPage: React.FC<{
                                 {isGlobal ? (
                                     <>
                                         <div className="font-bold text-slate-600 underline decoration-slate-300 mb-2 text-[10px]">【振込先】</div>
-                                        <div className="grid grid-cols-1 gap-y-1.5 text-[10px]">
-                                            {(info.banks || []).map((bank, idx) => (
-                                                <div key={idx} className="flex items-center border-b border-slate-100 pb-1">
-                                                    <div className="flex flex-col">
-                                                        <span className="font-bold whitespace-nowrap">{bank.bankName} {bank.branchName}</span>
-                                                        <span className="font-mono text-slate-600">{bank.accountType} {bank.accountNumber} {bank.accountHolder}</span>
+                                        {(info.banks || []).length > 0 ? (
+                                            <div className="grid grid-cols-1 gap-y-1.5 text-[10px]">
+                                                {(info.banks || []).map((bank, idx) => (
+                                                    <div key={idx} className="flex items-center border-b border-slate-100 pb-1">
+                                                        <div className="flex flex-col">
+                                                            <span className="font-bold whitespace-nowrap">{bank.bankName} {bank.branchName}</span>
+                                                            <span className="font-mono text-slate-600">{bank.accountType} {bank.accountNumber} {bank.accountHolder}</span>
+                                                        </div>
                                                     </div>
-                                                </div>
-                                            ))}
-                                        </div>
+                                                ))}
+                                            </div>
+                                        ) : (
+                                            <div className="text-[9px] text-rose-600 font-bold no-print">
+                                                ※振込先口座が設定されていないか、設定の読込に失敗しています（誤印字防止のため空欄）
+                                            </div>
+                                        )}
                                     </>
                                 ) : (
                                     <div className="h-20"></div> // Spacer for site cover
@@ -494,11 +508,20 @@ const SlipPage: React.FC<{
                         </div>
                     </div>
                     <div className="w-[40%] text-right text-[10px]">
-                        <h3 className="text-sm font-bold mb-1">{info.companyName}</h3>
-                        <p>{info.postalCode} {info.address}</p>
-                        <p className="mt-1 font-bold">TEL: {info.phone} / FAX: {info.fax}</p>
-                        <p className="font-bold">Email: {info.email}</p>
-                        <p className="mt-1 font-black">登録番号: {info.invoiceNumber}</p>
+                        {!settings && (
+                            <p className="text-[9px] text-rose-600 font-bold no-print">※会社設定が未読込のため印字を控えています</p>
+                        )}
+                        {info.companyName && <h3 className="text-sm font-bold mb-1">{info.companyName}</h3>}
+                        {(info.postalCode || info.address) && <p>{info.postalCode} {info.address}</p>}
+                        {(info.phone || info.fax) && (
+                            <p className="mt-1 font-bold">
+                                {info.phone ? `TEL: ${info.phone}` : ''}
+                                {info.phone && info.fax ? ' / ' : ''}
+                                {info.fax ? `FAX: ${info.fax}` : ''}
+                            </p>
+                        )}
+                        {info.email && <p className="font-bold">Email: {info.email}</p>}
+                        {info.invoiceNumber && <p className="mt-1 font-black">登録番号: {info.invoiceNumber}</p>}
                         <div className="mt-1 font-bold">受付担当: {slip.receivingPerson || '本部'}</div>
                     </div>
                 </div>
