@@ -729,6 +729,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
   const [estimates, setEstimates] = useState<Estimate[]>([]);
   const [selectedEstimate, setSelectedEstimate] = useState<Estimate | null>(null);
   const [isEditing, setIsEditing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | EstimateStatus>('all');
   const [isLoading, setIsLoading] = useState(true);
@@ -831,13 +832,59 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
     }
   }, [selectedEstimate, recalculate, padItems]);
 
-  const handleNewEstimate = async () => {
+  const isNewDraft = Boolean(selectedEstimate && !selectedEstimate.id);
+
+  const normalizeItemsForCompare = (items: SlipItem[] = []) =>
+    items
+      .filter(i => Boolean(i.name?.trim() || i.model?.trim() || i.dimensions?.trim() || safeNumber(i.quantity) !== 0 || safeNumber(i.appliedPrice) !== 0))
+      .map(i => ({
+        name: i.name || '',
+        model: i.model || '',
+        dimensions: i.dimensions || '',
+        quantity: safeNumber(i.quantity),
+        unit: i.unit || '個',
+        listPrice: safeNumber(i.listPrice),
+        appliedPrice: safeNumber(i.appliedPrice),
+      }));
+
+  const hasDraftContent = (est: Estimate | null): boolean => {
+    if (!est) return false;
+    const hasCustomer = Boolean((est.customerName || '').trim() && est.customerName !== '新規顧客');
+    const hasSite = Boolean((est.constructionName || '').trim());
+    const hasItems = normalizeItemsForCompare(est.items).length > 0;
+    return hasCustomer || hasSite || hasItems;
+  };
+
+  const hasUnsavedChanges = (): boolean => {
+    if (!selectedEstimate || !isEditing) return false;
+    if (isNewDraft) return hasDraftContent(selectedEstimate);
+    const saved = estimates.find(e => e.id === selectedEstimate.id);
+    if (!saved) return true;
+    return (
+      (saved.customerName || '') !== (selectedEstimate.customerName || '') ||
+      (saved.customerId || '') !== (selectedEstimate.customerId || '') ||
+      (saved.constructionName || '') !== (selectedEstimate.constructionName || '') ||
+      (saved.date || '') !== (selectedEstimate.date || '') ||
+      (saved.validUntil || '') !== (selectedEstimate.validUntil || '') ||
+      (saved.receivingPerson || '') !== (selectedEstimate.receivingPerson || '') ||
+      JSON.stringify(normalizeItemsForCompare(saved.items)) !== JSON.stringify(normalizeItemsForCompare(selectedEstimate.items))
+    );
+  };
+
+  const handleNewEstimate = () => {
+    if (isNewDraft) {
+      if (!hasDraftContent(selectedEstimate)) return;
+      if (!window.confirm('作成中の未保存の見積を破棄して、新しく作り直しますか？')) return;
+    } else if (isEditing && hasUnsavedChanges()) {
+      if (!window.confirm('編集中の内容は保存されていません。破棄して新規見積を作成しますか？')) return;
+    }
     const today = new Date();
-    const newEst: Omit<Estimate, 'id'> = {
+    const newDraft: Estimate = {
+      id: '',
       createdAt: Date.now(),
       date: getTodayJSTString(today),
       validUntil: addDaysJSTString(30, today),
-      customerName: '新規顧客',
+      customerName: '',
       constructionName: '',
       items: padItems([]),
       totalAmount: 0,
@@ -848,14 +895,61 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       deliveryDestination: 'none',
       slipNumber: `EST-${generateId().slice(0, 6).toUpperCase()}`
     };
-    try {
-      const id = await storage.addEstimate(newEst);
-      const saved = { ...newEst, id } as Estimate;
-      setSelectedEstimate(saved);
-      setIsEditing(true);
-    } catch (e) {
-      alert('新規見積の作成に失敗しました。');
+    setSelectedEstimate(newDraft);
+    setIsEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    if (!selectedEstimate) {
+      setIsEditing(false);
+      return;
     }
+    if (isNewDraft) {
+      if (hasDraftContent(selectedEstimate) && !window.confirm('未保存の新規見積を破棄しますか？')) return;
+      setSelectedEstimate(null);
+      setIsEditing(false);
+      return;
+    }
+    if (hasUnsavedChanges() && !window.confirm('編集中の変更を破棄して保存済みの内容に戻しますか？')) {
+      return;
+    }
+    const saved = estimates.find(e => e.id === selectedEstimate.id);
+    if (saved) {
+      setSelectedEstimate({ ...saved, items: padItems(saved.items) });
+    }
+    setIsEditing(false);
+  };
+
+  const handleSelectEstimate = (e: Estimate) => {
+    if (selectedEstimate?.id === e.id && !isNewDraft) return;
+    if (isEditing && hasUnsavedChanges()) {
+      if (!window.confirm('編集中の内容は保存されていません。破棄して別の見積を開きますか？')) return;
+    }
+    setSelectedEstimate({ ...e, items: padItems(e.items) });
+    setIsEditing(false);
+  };
+
+  const handleDeleteEstimate = async () => {
+    if (!selectedEstimate || !selectedEstimate.id || isSaving) return;
+    if (!window.confirm('この見積データを削除しますか？')) return;
+    setIsSaving(true);
+    try {
+      await storage.deleteEstimate(selectedEstimate.id);
+      setSelectedEstimate(null);
+      setIsEditing(false);
+    } catch (e: any) {
+      console.error('Delete Estimate Error:', e);
+      alert(`削除に失敗しました: ${e?.message || '不明なエラー'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleCloseModal = () => {
+    if (isEditing && hasUnsavedChanges()) {
+      if (!window.confirm('編集中の内容は保存されていません。破棄して見積管理を閉じますか？')) return;
+    }
+    onClose();
   };
 
   const handleUpdateItem = useCallback((idx: number, data: Partial<SlipItem>) => {
@@ -880,9 +974,10 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
     recalculate(items, {});
   }, [selectedEstimate, recalculate]);
   const handleSave = async () => {
-    if (!selectedEstimate) return;
-    if (!selectedEstimate.id) {
-      alert('エラー: 見積IDが見つかりません。新規作成し直してください。');
+    if (!selectedEstimate || isSaving) return;
+    const trimmedCustomer = (selectedEstimate.customerName || '').trim();
+    if (!trimmedCustomer) {
+      alert('顧客名を入力または選択してください。');
       return;
     }
     const items = selectedEstimate.items || [];
@@ -927,18 +1022,31 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
     }
     const payload: Estimate = {
       ...selectedEstimate,
+      customerName: trimmedCustomer,
       items: cleanedItems,
       totalAmount: total,
       taxAmount: tax,
       grandTotal: grand,
     };
+    setIsSaving(true);
     try {
-      await storage.updateEstimate(selectedEstimate.id, payload);
-      setSelectedEstimate(payload);
+      if (!selectedEstimate.id) {
+        const { id: _unused, ...newPayload } = {
+          ...payload,
+          createdAt: Date.now(),
+        };
+        const newId = await storage.addEstimate(newPayload);
+        setSelectedEstimate({ ...newPayload, id: newId });
+      } else {
+        await storage.updateEstimate(selectedEstimate.id, payload);
+        setSelectedEstimate(payload);
+      }
       setIsEditing(false);
     } catch (e: any) {
       console.error("Save Error:", e);
       alert(`保存に失敗しました: ${e.message || '不明なエラー'}`);
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -1022,7 +1130,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
             <div><h2 className="text-base sm:text-2xl font-black text-slate-900 tracking-tight">見積管理</h2><p className="hidden sm:block text-[10px] text-slate-400 font-bold uppercase tracking-widest mt-0.5 font-mono">ESTIMATE MANAGEMENT SYSTEM PRO</p></div>
           </div>
           <div className="flex items-center gap-1 sm:gap-3">
-            <button onClick={onClose} className="p-1.5 sm:p-2 hover:bg-slate-100 rounded-xl transition-all"><X size={20} className="sm:hidden" /><X size={28} className="hidden sm:block" /></button>
+            <button onClick={handleCloseModal} className="p-1.5 sm:p-2 hover:bg-slate-100 rounded-xl transition-all"><X size={20} className="sm:hidden" /><X size={28} className="hidden sm:block" /></button>
           </div>
         </div>
 
@@ -1076,12 +1184,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
             </div>
             <div className="flex-1 overflow-y-auto p-2 sm:p-4 space-y-2 sm:space-y-3">
               {filteredEstimates.map(e => (
-                <div key={e.id} onClick={() => {
-                  if (selectedEstimate?.id !== e.id) {
-                    setSelectedEstimate({ ...e, items: padItems(e.items) });
-                    setIsEditing(false);
-                  }
-                }} className={`p-2.5 sm:p-4 rounded-xl sm:rounded-2xl border transition-all cursor-pointer group ${selectedEstimate?.id === e.id ? 'bg-amber-50 border-amber-300 shadow-md' : 'bg-white hover:border-amber-200 hover:shadow-sm'}`}>
+                <div key={e.id} onClick={() => handleSelectEstimate(e)} className={`p-2.5 sm:p-4 rounded-xl sm:rounded-2xl border transition-all cursor-pointer group ${selectedEstimate?.id === e.id ? 'bg-amber-50 border-amber-300 shadow-md' : 'bg-white hover:border-amber-200 hover:shadow-sm'}`}>
                   <div className="flex justify-between items-start mb-1.5 sm:mb-2">
                     <span className="text-[8px] sm:text-[9px] font-black text-slate-400 font-mono">#{e.slipNumber}</span>
                     <div className="flex items-center gap-1">
@@ -1113,13 +1216,18 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                   <div className="flex flex-col items-center gap-4 w-full py-6" style={{ minWidth: 'calc(210mm + 64px)' }}>
                     {/* Sticky control bar */}
                     <div className="no-print bg-white p-2 sm:p-4 rounded-xl sm:rounded-2xl shadow-xl sticky top-2 sm:top-4 z-20 border border-slate-200 flex gap-2 justify-between items-center" style={{ width: '210mm' }}>
-                      <div className="flex gap-2">
-                        <button onClick={handleSave} className="bg-blue-600 text-white px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg active:scale-95 hover:bg-blue-700"><Save size={16} /> 保存</button>
-                        <button onClick={() => setIsEditing(false)} className="bg-slate-100 px-4 py-2 rounded-xl text-xs font-black hover:bg-slate-200">キャンセル</button>
+                      <div className="flex items-center gap-2">
+                        <button onClick={handleSave} disabled={isSaving} className="bg-blue-600 text-white px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg active:scale-95 hover:bg-blue-700 disabled:opacity-50"><Save size={16} /> {isSaving ? '保存中...' : '保存'}</button>
+                        <button onClick={handleCancelEdit} disabled={isSaving} className="bg-slate-100 px-4 py-2 rounded-xl text-xs font-black hover:bg-slate-200 disabled:opacity-50">キャンセル</button>
+                        {isNewDraft && (
+                          <span className="text-[10px] font-black text-amber-700 bg-amber-100 px-2.5 py-1 rounded-full">未保存（保存を押すまで一覧に残りません）</span>
+                        )}
                       </div>
                       <div className="flex gap-2">
                         <button onClick={handleManualAdd} className="bg-slate-800 text-white px-3 py-2 rounded-xl text-xs font-black flex items-center gap-1 hover:bg-slate-700"><Plus size={14} /> 行を追加</button>
-                        <button onClick={async () => window.confirm('見積データを削除しますか？') && storage.deleteEstimate(selectedEstimate.id)} className="p-2 text-rose-500 hover:bg-rose-50 rounded-xl"><Trash2 size={16} /></button>
+                        {selectedEstimate.id && (
+                          <button onClick={handleDeleteEstimate} disabled={isSaving} className="p-2 text-rose-500 hover:bg-rose-50 rounded-xl disabled:opacity-50"><Trash2 size={16} /></button>
+                        )}
                       </div>
                     </div>
                     {/* Edit panel with cover meta */}
@@ -1187,7 +1295,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                         <button onClick={() => setPreviewScale(s => Math.min(3.0, s + 0.1))} className="p-1 hover:bg-slate-200 rounded"><Plus size={14} /></button>
                       </div>
                       <button onClick={handlePrintEstimate} className="bg-slate-100 text-slate-900 border border-slate-200 px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 hover:bg-slate-200 shadow-sm"><Printer size={16} /> 印刷</button>
-                      <button onClick={async () => window.confirm('見積データを削除しますか？') && storage.deleteEstimate(selectedEstimate.id)} className="p-2 text-rose-500 hover:bg-rose-50 rounded-xl"><Trash2 size={18} /></button>
+                      <button onClick={handleDeleteEstimate} disabled={isSaving} className="p-2 text-rose-500 hover:bg-rose-50 rounded-xl disabled:opacity-50"><Trash2 size={18} /></button>
                     </div>
                     {isEstimateExpired(selectedEstimate.validUntil) && (
                       <div className="w-full px-3 py-2 bg-rose-50 border border-rose-200 rounded-xl text-xs font-black text-rose-700 flex items-center justify-between gap-2">
