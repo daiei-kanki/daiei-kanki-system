@@ -424,6 +424,23 @@ export const updateCustomer = async (id: string, c: Partial<Customer>) => {
 };
 export const deleteCustomer = (id: string) => deleteDoc(doc(db, COLLECTIONS.CUSTOMERS, id));
 
+/**
+ * No.46: 顧客と、その顧客に紐づく単価ルールを一括削除して孤児ルールの残存・別顧客への誤適用を防止する。
+ */
+export const deleteCustomerWithRules = async (customerId: string, ruleIds: string[]): Promise<number> => {
+    const uniqueRuleIds = Array.from(new Set(ruleIds.filter(Boolean)));
+    if (uniqueRuleIds.length <= 440) {
+        const batch = writeBatch(db);
+        uniqueRuleIds.forEach(rId => batch.delete(doc(db, COLLECTIONS.RULES, rId)));
+        batch.delete(doc(db, COLLECTIONS.CUSTOMERS, customerId));
+        await batch.commit();
+        return uniqueRuleIds.length;
+    }
+    await bulkDeletePricingRules(uniqueRuleIds);
+    await deleteDoc(doc(db, COLLECTIONS.CUSTOMERS, customerId));
+    return uniqueRuleIds.length;
+};
+
 export const addPricingRule = async (r: Omit<PricingRule, 'id'>) => {
     if (!Number.isFinite(r.value) || (r.method === 'fixed_price' && r.value <= 0) || (r.method === 'percent_of_list' && r.value <= 0) || (r.method === 'markup_on_cost' && r.value <= -100)) {
         throw new Error('INVALID_PRICING_RULE_VALUE');

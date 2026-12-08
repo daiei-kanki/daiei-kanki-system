@@ -666,6 +666,36 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
         }
     };
 
+    const handleDeleteCustomer = async (cust: Customer) => {
+        const normName = normalizeForSearch(cust.name);
+        const hasOtherSameName = customers.some(c => c.id !== cust.id && normalizeForSearch(c.name) === normName);
+        const relatedRules = rules.filter(r =>
+            r.customerId === cust.id ||
+            (!r.customerId && !hasOtherSameName && normalizeForSearch(r.customerName) === normName)
+        );
+        const msg = relatedRules.length > 0
+            ? `「${cust.name}」を削除してもよろしいですか？\n\nこの顧客に紐づく単価ルール ${relatedRules.length.toLocaleString()} 件も一緒に削除されます（同じ名前で再登録しても古いルールは復活しません）。\n※この操作は取り消せません。`
+            : `「${cust.name}」を削除してもよろしいですか？（紐づく単価ルールは 0 件です）\n※この操作は取り消せません。`;
+        if (!window.confirm(msg)) return;
+        setIsSaving(true);
+        try {
+            const deletedRules = await storage.deleteCustomerWithRules(cust.id, relatedRules.map(r => r.id));
+            setListSelected(prev => {
+                if (!prev.has(cust.id)) return prev;
+                const next = new Set(prev);
+                next.delete(cust.id);
+                return next;
+            });
+            if (deletedRules > 0) {
+                alert(`「${cust.name}」と紐づく単価ルール ${deletedRules.toLocaleString()} 件を削除しました。`);
+            }
+        } catch (err: any) {
+            alert(`顧客の削除に失敗しました: ${err?.message || '不明なエラー'}`);
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
     if (view === 'live_rules') {
         const countPercent = liveRulesList.filter(e => e.rule.method === 'percent_of_list').length;
         const countMarkup = liveRulesList.filter(e => e.rule.method === 'markup_on_cost').length;
@@ -1164,7 +1194,7 @@ export const PricingManager = ({ rules, customers, items, onClose }: PricingMana
                                             >
                                                 <Edit3 size={16} />
                                             </button>
-                                            <button onClick={(e) => { e.stopPropagation(); if (window.confirm('この顧客を削除してもよろしいですか？関連する単価ルールも削除される可能性があります。')) storage.deleteCustomer(cust.id); }} className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-red-500">
+                                            <button onClick={(e) => { e.stopPropagation(); handleDeleteCustomer(cust); }} disabled={isSaving} className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-red-500 disabled:opacity-40">
                                                 <Trash2 size={16} />
                                             </button>
                                         </div>
