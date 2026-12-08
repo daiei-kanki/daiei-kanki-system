@@ -5,7 +5,7 @@ import { FEATURE_FLAGS, FEATURE_DISABLED_MESSAGES } from '../config/featureFlags
 import { X, Trash2, Printer, FileText, ShoppingCart, Save, HardHat, Loader2, Edit3, FileOutput, CheckSquare, Square, Search, MapPin, Clock, Users, Info, RotateCcw, AlertTriangle, ArrowRight, Package, Layers, Check, PlusCircle, Calculator, History, Archive, FileStack, ChevronDown, ChevronRight, Building2, Eye, EyeOff, Calendar, User, UserCheck, Camera, Sparkles, Plus, Minus, MessageSquare, Edit2, LayoutGrid, FileSearch, Database, Mail, GripVertical } from 'lucide-react';
 import * as storage from '../services/firebaseService';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
-import { normalizeForSearch, filterAndSortItems, getAppliedPrice, naturalCompare, getTodayJSTString, getTodayJSTMonthString, getJSTDateTimeParts, getBillingPeriod } from '../services/searchUtils';
+import { normalizeForSearch, filterAndSortItems, getAppliedPrice, naturalCompare, getTodayJSTString, getTodayJSTMonthString, getJSTDateTimeParts, getBillingPeriod, toHalfWidthAccountNumber } from '../services/searchUtils';
 import { parseReturnMemo } from '../services/geminiService';
 
 import { AppSettings } from '../types';
@@ -414,7 +414,7 @@ const SlipPage: React.FC<{
                                                     <div key={idx} className="flex items-center border-b border-slate-100 pb-1">
                                                         <div className="flex flex-col">
                                                             <span className="font-bold whitespace-nowrap">{bank.bankName} {bank.branchName}</span>
-                                                            <span className="font-mono text-slate-600">{bank.accountType} {bank.accountNumber} {bank.accountHolder}</span>
+                                                            <span className="font-mono text-slate-600">{bank.accountType} {toHalfWidthAccountNumber(bank.accountNumber)} {bank.accountHolder}</span>
                                                         </div>
                                                     </div>
                                                 ))}

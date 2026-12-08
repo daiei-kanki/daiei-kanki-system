@@ -40,6 +40,18 @@ export const getTodayJSTMonthString = (d: Date = new Date()): string => {
 };
 
 /**
+ * 口座番号などの全角数字・全角ハイフン・空白を半角に正規化します（No.106）。
+ */
+export const toHalfWidthAccountNumber = (val?: string): string => {
+    if (!val) return '';
+    return val
+        .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+        .replace(/[ー－―‐]/g, '-')
+        .replace(/[\s　]+/g, '')
+        .trim();
+};
+
+/**
  * 日本時間(JST)基準で指定日数後(または前)の「YYYY-MM-DD」文字列を返します。
  */
 export const addDaysJSTString = (days: number, d: Date = new Date()): string => {

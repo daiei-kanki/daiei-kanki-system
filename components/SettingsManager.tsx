@@ -3,6 +3,7 @@ import React, { useState, useEffect } from 'react';
 import { AppSettings, BankInfo } from '../types';
 import { X, Save, Plus, Trash2, Building2, MapPin, Phone, Printer, Mail, Landmark, Loader2, ShieldAlert, KeyRound } from 'lucide-react';
 import * as storage from '../services/firebaseService';
+import { toHalfWidthAccountNumber } from '../services/searchUtils';
 
 interface SettingsManagerProps {
     settings: AppSettings | null;
@@ -23,16 +24,33 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
     });
     const [isSaving, setIsSaving] = useState(false);
 
+    const hasFullWidthBankNumber = (settings?.banks || []).some(
+        b => b.accountNumber && b.accountNumber !== toHalfWidthAccountNumber(b.accountNumber)
+    );
+
     useEffect(() => {
         if (settings) {
-            setFormData(settings);
+            setFormData({
+                ...settings,
+                banks: (settings.banks || []).map(b => ({
+                    ...b,
+                    accountNumber: toHalfWidthAccountNumber(b.accountNumber)
+                }))
+            });
         }
     }, [settings]);
 
     const handleSave = async () => {
         setIsSaving(true);
         try {
-            await storage.updateSettings(settings?.id || 'new', formData);
+            const normalizedFormData: AppSettings = {
+                ...formData,
+                banks: (formData.banks || []).map(b => ({
+                    ...b,
+                    accountNumber: toHalfWidthAccountNumber(b.accountNumber)
+                }))
+            };
+            await storage.updateSettings(settings?.id || 'new', normalizedFormData);
             alert('設定を保存しました。');
             onClose();
         } catch (err) {
@@ -229,6 +247,11 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                             </button>
                         </div>
                         <div className="space-y-4">
+                            {hasFullWidthBankNumber && (
+                                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs font-bold text-amber-800">
+                                    ※全角数字で登録されていた口座番号を半角数字に自動変換しました。このまま「設定を保存」を押すと登録データも半角に統一されます。
+                                </div>
+                            )}
                             {(formData.banks || []).map((bank, idx) => (
                                 <div key={idx} className="p-6 bg-slate-50 rounded-2xl border-2 border-slate-100 relative group animate-in slide-in-from-right-4 duration-200">
                                     <button
@@ -273,8 +296,10 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                             <label className="text-[9px] font-black text-slate-400 uppercase ml-1">口座番号</label>
                                             <input
                                                 type="text"
+                                                inputMode="numeric"
                                                 value={bank.accountNumber}
                                                 onChange={e => updateBank(idx, { accountNumber: e.target.value })}
+                                                onBlur={e => updateBank(idx, { accountNumber: toHalfWidthAccountNumber(e.target.value) })}
                                                 placeholder="0123456"
                                                 className="w-full px-3 py-2 border rounded-lg font-bold text-sm outline-none font-mono"
                                             />
