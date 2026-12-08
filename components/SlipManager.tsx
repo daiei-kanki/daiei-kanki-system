@@ -217,15 +217,17 @@ const SlipPage: React.FC<{
     const pageItems = useMemo(() => slip.items?.slice(0, 16) || [], [slip.items]);
     const pageTotal = useMemo(() => {
         return pageItems.reduce((acc, item) => {
-            return acc + ((item.appliedPrice || 0) * (item.deliveredQuantity ?? item.quantity));
+            return acc + Math.round((item.appliedPrice || 0) * (item.deliveredQuantity ?? item.quantity));
         }, 0);
     }, [pageItems]);
 
     const prevAmt = slip.previousBillingAmount || 0;
     const payRec = slip.paymentReceived || 0;
     const carriedForward = prevAmt - payRec;
-    const currentSales = isCover ? (slip.totalAmount || 0) : pageTotal;
-    const currentTax = Math.round(currentSales * 0.1);
+    const currentSales = isCover ? Math.round(slip.totalAmount || 0) : pageTotal;
+    const currentTax = isGlobal
+        ? (slip.taxAmount !== undefined ? slip.taxAmount : Math.round(currentSales * 0.1))
+        : (slip.taxAmount !== undefined ? slip.taxAmount : 0);
     const currentGrandTotal = carriedForward + currentSales + currentTax;
 
     // 出庫・納品系の伝票か
@@ -332,8 +334,8 @@ const SlipPage: React.FC<{
                                     </tbody>
                                 </table>
                             ) : (
-                                <div className="flex justify-center py-6">
-                                    <table className="w-[50%] border-collapse border-b-4 border-slate-900 border-x-2 border-t">
+                                <div className="flex flex-col items-center py-6 gap-2">
+                                    <table className="w-[56%] border-collapse border-b-4 border-slate-900 border-x-2 border-t">
                                         <thead>
                                             <tr className="bg-slate-900 text-white">
                                                 <th className="py-2 px-4 text-center font-bold text-[11px] tracking-widest">今回売上額 (税抜) / Monthly Sales Excl. Tax</th>
@@ -347,6 +349,11 @@ const SlipPage: React.FC<{
                                             </tr>
                                         </tbody>
                                     </table>
+                                    <p className="text-[10px] font-bold text-slate-500 text-center">
+                                        {(slip as any).isPartOfGlobalInvoice
+                                            ? '※消費税（10%）は御請求書（総括表）にて全現場の税抜合計に対し一括計算しております（参考税額: ¥' + Math.round(currentSales * 0.1).toLocaleString() + '）'
+                                            : `※参考消費税（10%）: ¥${Math.round(currentSales * 0.1).toLocaleString()} ／ 税込合計: ¥${(currentSales + Math.round(currentSales * 0.1)).toLocaleString()}`}
+                                    </p>
                                 </div>
                             )}
                         </div>
@@ -381,6 +388,9 @@ const SlipPage: React.FC<{
                                                 <span className="font-mono text-slate-900">{fmtVal(currentSales)}</span>
                                             </>
                                         )}
+                                    </div>
+                                    <div className="bg-white border-t border-slate-100 px-4 py-1 text-[8px] font-bold text-slate-500 shrink-0">
+                                        ※消費税（10%）は適格請求書（インボイス）の端数処理ルールに基づき、全現場の税抜合計に対して総括表で一括計算しております。
                                     </div>
                                 </div>
                             );
@@ -612,6 +622,11 @@ const SlipPage: React.FC<{
                                             <span className="text-slate-700">税抜合計金額 (10%対象)</span>
                                             <span className="font-mono underline underline-offset-2 decoration-double decoration-slate-900">{fmtYen(docTotal)}</span>
                                         </div>
+                                        {(slip as any).isPartOfGlobalInvoice && (
+                                            <div className="text-[8px] font-bold text-slate-500 text-right pt-0.5">
+                                                ※消費税は御請求書（総括表）にて一括計算
+                                            </div>
+                                        )}
                                     </div>
                                 ) : (
                                     <>
@@ -2551,8 +2566,8 @@ export const SlipManager: React.FC<{
                     });
                 }
                 
-                // 現場別合計を計算
-                siteTotals.set(currentSKey, (siteTotals.get(currentSKey) || 0) + (price * qty));
+                // 現場別合計を計算（行単位で円丸めし、総括表と現場別内訳の1円ズレを防止）
+                siteTotals.set(currentSKey, (siteTotals.get(currentSKey) || 0) + Math.round(price * qty));
             });
         });
 
@@ -2668,11 +2683,13 @@ export const SlipManager: React.FC<{
         siteItemsMap.forEach((items, sName) => {
             if (targetSite && formatSiteName(targetSite) !== sName) return;
             const sItems = Array.from(items.values()).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
-            const sNet = sItems.reduce((acc, b) => acc + ((b.appliedPrice || 0) * (b.deliveredQuantity || 0)), 0);
-            const sTax = Math.round(sNet * 0.1);
+            const sNet = sItems.reduce((acc, b) => acc + Math.round((b.appliedPrice || 0) * (b.deliveredQuantity || 0)), 0);
+            // No.51: 一括請求（総括表あり）の場合はインボイス原則に従い消費税は総括表で1回丸め、現場別・明細側は税抜内訳とする（単独現場発行時のみ現場単位で算出）
+            const isPartOfGlobalInvoice = !targetSite;
+            const sTax = isPartOfGlobalInvoice ? 0 : Math.round(sNet * 0.1);
             const siteSlipNo = `DET-${targetMonth.replace('-', '')}-${buildSiteSlipCode(sName)}`;
             
-            const baseMeta: any = { customerName: cName, constructionName: sName, totalAmount: sNet, taxAmount: sTax, grandTotal: sNet + sTax, date: end, orderDate: start, createdAt: Date.now(), isClosed: true, slipNumber: siteSlipNo };
+            const baseMeta: any = { customerName: cName, constructionName: sName, totalAmount: sNet, taxAmount: sTax, grandTotal: sNet + sTax, isPartOfGlobalInvoice, date: end, orderDate: start, createdAt: Date.now(), isClosed: true, slipNumber: siteSlipNo };
             allDocs.push({ ...baseMeta, id: 'site-cover-' + sName, type: 'cover' });
             // 納品明細書 (伝票別分割表示)
             const slipGroups = new Map<string, (SlipItem & { sourceSlipNo?: string })[]>();
@@ -2690,8 +2707,8 @@ export const SlipManager: React.FC<{
                 return a[0].localeCompare(b[0]);
             }).forEach(([sourceSlipNo, dItems]) => {
                 const orderDate = dItems[0]?.orderDate || '';
-                const dNet = dItems.reduce((acc, b) => acc + ((b.appliedPrice || 0) * (b.deliveredQuantity || 0)), 0);
-                const dTax = Math.round(dNet * 0.1);
+                const dNet = dItems.reduce((acc, b) => acc + Math.round((b.appliedPrice || 0) * (b.deliveredQuantity || 0)), 0);
+                const dTax = isPartOfGlobalInvoice ? 0 : Math.round(dNet * 0.1);
                 
                 // 元伝票の決定: 対象月の確定伝票(validSlips)の中から provisional を最優先で検索
                 const originalSlip = validSlips.find(s => s.slipNumber === sourceSlipNo && s.type === 'provisional')
