@@ -431,26 +431,32 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
                   }}
                   onChange={e => setFormData(p => ({ ...p, listPrice: e.target.value }))}
                   onBlur={() => {
-                    // 定価変更時：仕入値・売値の掛け率を定価変更分だけスライド
+                    // No.24: 定価変更時、仕入値・標準売値を掛け率スライドするか必ず確認ダイアログで聞く
                     const newListPrice = parseFloat(formData.listPrice) || 0;
                     const oldListPrice = prevListPriceRef.current;
-                    
-                    // 定価が有効な値で、かつ変更されている場合にスライド計算を行う
+
                     if (newListPrice > 0 && oldListPrice > 0 && newListPrice !== oldListPrice) {
                       const costValue = parseFloat(formData.costPrice) || 0;
                       const sellingValue = parseFloat(formData.sellingPrice) || 0;
-                      
-                      // 掛け率を計算して新定価に適用
                       const newCost = Math.round(newListPrice * (costValue / oldListPrice));
                       const newSelling = Math.round(newListPrice * (sellingValue / oldListPrice));
-                      
-                      setFormData(p => ({
-                        ...p,
-                        costPrice: newCost.toString(),
-                        sellingPrice: newSelling.toString()
-                      }));
-                      
-                      // 参考値を更新
+
+                      if ((costValue > 0 || sellingValue > 0) && (newCost !== costValue || newSelling !== sellingValue)) {
+                        const ok = window.confirm(
+                          `定価が変更されました（¥${oldListPrice.toLocaleString()} → ¥${newListPrice.toLocaleString()}）。\n\n` +
+                          `現在の掛け率を維持して、仕入値・標準売値も自動でスライド更新しますか？\n` +
+                          `・仕入値: ¥${costValue.toLocaleString()} → ¥${newCost.toLocaleString()}\n` +
+                          `・標準売値: ¥${sellingValue.toLocaleString()} → ¥${newSelling.toLocaleString()}\n\n` +
+                          `※「キャンセル」を押すと定価のみ変更し、仕入値・標準売値はそのまま残します。`
+                        );
+                        if (ok) {
+                          setFormData(p => ({
+                            ...p,
+                            costPrice: newCost.toString(),
+                            sellingPrice: newSelling.toString()
+                          }));
+                        }
+                      }
                       prevListPriceRef.current = newListPrice;
                     }
                   }}
