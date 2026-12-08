@@ -33,6 +33,23 @@ const isEstimateExpired = (validUntil?: string): boolean => {
   return validUntil < getTodayJSTString();
 };
 
+const isAdjustmentRow = (item?: Partial<SlipItem>): boolean => {
+  if (!item) return false;
+  if ((item as any).isAdjustment) return true;
+  if (item.category === '調整品目') return true;
+  const name = (item.name || '').trim();
+  return /(値引き|値引|破損代|破損|調整|割引)/.test(name);
+};
+
+const safeNumber = (v: unknown): number => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+};
+
 const generateId = () => {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
   return Math.random().toString(36).substring(2, 11) + Date.now().toString(36);
@@ -451,23 +468,83 @@ const EstimateEditRow = React.memo(({
             </div>
           </td>
           <td className="text-right border-r">
-            <input type="number" value={item?.quantity === 0 ? '' : (item?.quantity ?? '')} onChange={e => onUpdateItem(globalIdx, { quantity: parseFloat(e.target.value) || 0 })}
-              className="w-full text-[10px] px-1 py-0.5 border rounded text-right" placeholder="0" />
+            <input
+              type="number"
+              value={item?.quantity === 0 ? '' : (item?.quantity ?? '')}
+              onChange={e => {
+                const raw = e.target.value;
+                const val = raw === '' ? 0 : parseFloat(raw);
+                const nextQty = Number.isFinite(val) ? val : 0;
+                onUpdateItem(globalIdx, { quantity: nextQty, ...(nextQty >= 0 ? { _negQtyConfirmed: false } : {}) } as any);
+              }}
+              onBlur={() => {
+                const q = safeNumber(item?.quantity);
+                if (q < 0 && !isAdjustmentRow(item) && !(item as any)?._negQtyConfirmed) {
+                  const ok = window.confirm(
+                    `⚠️ 通常の資材行（${item?.name || `${globalIdx + 1}行目`}）にマイナスの数量（${q}）が入力されています。\n` +
+                    `打ち間違いではありませんか？\n\n` +
+                    `・このままマイナス数量を残す場合は「OK」\n・打ち間違いで 0 に戻す場合は「キャンセル」を押してください。`
+                  );
+                  if (ok) {
+                    onUpdateItem(globalIdx, { _negQtyConfirmed: true } as any);
+                  } else {
+                    onUpdateItem(globalIdx, { quantity: 0, _negQtyConfirmed: false } as any);
+                  }
+                }
+              }}
+              className={`w-full text-[10px] px-1 py-0.5 border rounded text-right ${safeNumber(item?.quantity) < 0 && !isAdjustmentRow(item) ? 'border-rose-500 bg-rose-50 text-rose-700 font-bold' : ''}`}
+              placeholder="0"
+            />
           </td>
           <td className="text-center border-r">
             <input type="text" value={item?.unit || '個'} onChange={e => onUpdateItem(globalIdx, { unit: e.target.value })}
               className="w-full text-[10px] px-1 py-0.5 border rounded text-center" />
           </td>
           <td className="text-right border-r">
-            <input type="number" value={item?.listPrice ?? ''} onChange={e => onUpdateItem(globalIdx, { listPrice: parseFloat(e.target.value) || 0 })}
-              className="w-full text-[10px] px-1 py-0.5 border rounded text-right text-slate-400" placeholder="0" />
+            <input
+              type="number"
+              min="0"
+              value={item?.listPrice ?? ''}
+              onChange={e => {
+                const raw = e.target.value;
+                const val = raw === '' ? 0 : parseFloat(raw);
+                onUpdateItem(globalIdx, { listPrice: Number.isFinite(val) && val >= 0 ? val : 0 });
+              }}
+              className="w-full text-[10px] px-1 py-0.5 border rounded text-right text-slate-400"
+              placeholder="0"
+            />
           </td>
           <td className="text-right border-r">
-            <input type="number" value={item?.appliedPrice ?? ''} onChange={e => onUpdateItem(globalIdx, { appliedPrice: parseFloat(e.target.value) || 0 })}
-              className="w-full text-[10px] px-1 py-0.5 border rounded text-right font-bold text-emerald-700" placeholder="0" />
+            <input
+              type="number"
+              value={item?.appliedPrice ?? ''}
+              onChange={e => {
+                const raw = e.target.value;
+                const val = raw === '' ? 0 : parseFloat(raw);
+                const nextPrice = Number.isFinite(val) ? val : 0;
+                onUpdateItem(globalIdx, { appliedPrice: nextPrice, ...(nextPrice >= 0 ? { _negPriceConfirmed: false } : {}) } as any);
+              }}
+              onBlur={() => {
+                const p = safeNumber(item?.appliedPrice);
+                if (p < 0 && !isAdjustmentRow(item) && !(item as any)?._negPriceConfirmed) {
+                  const ok = window.confirm(
+                    `⚠️ 通常の資材行（${item?.name || `${globalIdx + 1}行目`}）にマイナスの売価（¥${p.toLocaleString()}）が入力されています。\n` +
+                    `打ち間違いではありませんか？（値引き・破損代などの調整品目のみマイナスを想定しています）\n\n` +
+                    `・このままマイナス売価を残す場合は「OK」\n・打ち間違いで 0 に戻す場合は「キャンセル」を押してください。`
+                  );
+                  if (ok) {
+                    onUpdateItem(globalIdx, { _negPriceConfirmed: true } as any);
+                  } else {
+                    onUpdateItem(globalIdx, { appliedPrice: 0, _negPriceConfirmed: false } as any);
+                  }
+                }
+              }}
+              className={`w-full text-[10px] px-1 py-0.5 border rounded text-right font-bold ${safeNumber(item?.appliedPrice) < 0 ? (isAdjustmentRow(item) ? 'border-amber-400 bg-amber-50 text-amber-800' : 'border-rose-500 bg-rose-50 text-rose-700') : 'text-emerald-700'}`}
+              placeholder="0"
+            />
           </td>
-          <td className="text-right border-r text-[10px] font-mono">
-            {item ? ((item.appliedPrice || 0) * (item.quantity || 0)).toLocaleString() : ''}
+          <td className={`text-right border-r text-[10px] font-mono ${item && Math.round(safeNumber(item.appliedPrice) * safeNumber(item.quantity)) < 0 ? 'text-rose-600 font-bold' : ''}`}>
+            {item ? Math.round(safeNumber(item.appliedPrice) * safeNumber(item.quantity)).toLocaleString() : ''}
           </td>
           <td className="text-center w-8">
             <button onMouseDown={e => { e.preventDefault(); onDeleteItem(globalIdx); }}
@@ -595,11 +672,6 @@ const EstimateDetailPage = React.memo(({ estimate, pageNumber, settings }: {
   pageNumber: number,
   settings: AppSettings | null,
 }) => {
-  const info = settings || DEFAULT_COMPANY_INFO;
-  const computedTotal = pageTotals.reduce((s, p) => s + p.total, 0);
-  const displayTotal = computedTotal > 0 || (estimate.items || []).length > 0 ? computedTotal : Math.round(estimate.totalAmount || 0);
-  const displayTax = Math.round(displayTotal * 0.1);
-  const displayGrandTotal = displayTotal + displayTax;
   const pageItems = (estimate.items || []).slice((pageNumber - 1) * 16, pageNumber * 16);
   const paddedItems = [...Array(16)].map((_, i) => pageItems[i]);
 
@@ -813,8 +885,56 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       alert('エラー: 見積IDが見つかりません。新規作成し直してください。');
       return;
     }
+    const items = selectedEstimate.items || [];
+    const unconfirmedNegRows = items
+      .map((it, idx) => ({ it, idx }))
+      .filter(({ it }) => {
+        if (isAdjustmentRow(it)) return false;
+        const negQty = safeNumber(it.quantity) < 0 && !(it as any)._negQtyConfirmed;
+        const negPrice = safeNumber(it.appliedPrice) < 0 && !(it as any)._negPriceConfirmed;
+        return negQty || negPrice;
+      });
+    if (unconfirmedNegRows.length > 0) {
+      const preview = unconfirmedNegRows
+        .slice(0, 5)
+        .map(({ it, idx }) => `・${idx + 1}行目「${it.name || '品名未入力'}」(数量: ${safeNumber(it.quantity)}, 売価: ¥${safeNumber(it.appliedPrice).toLocaleString()})`)
+        .join('\n');
+      const okNeg = window.confirm(
+        `⚠️ 通常の資材行にマイナスの数量または売価が含まれています（${unconfirmedNegRows.length}件）。\n` +
+        `${preview}${unconfirmedNegRows.length > 5 ? '\n…他' : ''}\n\n` +
+        `値引き・破損代などの調整品目以外へのマイナス入力は打ち間違いの恐れがあります。\nこのまま保存してよろしいですか？（キャンセルで編集画面に戻ります）`
+      );
+      if (!okNeg) return;
+    }
+    const cleanedItems = items.map(it => {
+      const { _negQtyConfirmed, _negPriceConfirmed, ...rest } = it as any;
+      return {
+        ...rest,
+        quantity: safeNumber(it.quantity),
+        appliedPrice: safeNumber(it.appliedPrice),
+        listPrice: Math.max(0, safeNumber(it.listPrice)),
+        costPrice: Math.max(0, safeNumber(it.costPrice)),
+      } as SlipItem;
+    });
+    const total = cleanedItems.reduce((s, i) => s + Math.round(i.appliedPrice * i.quantity), 0);
+    const tax = Math.round(total * 0.1);
+    const grand = total + tax;
+    if (grand < 0) {
+      const okTotalNeg = window.confirm(
+        `⚠️ 御見積合計金額（税込）がマイナス（¥${grand.toLocaleString()}）になっています。\nこのまま保存してよろしいですか？`
+      );
+      if (!okTotalNeg) return;
+    }
+    const payload: Estimate = {
+      ...selectedEstimate,
+      items: cleanedItems,
+      totalAmount: total,
+      taxAmount: tax,
+      grandTotal: grand,
+    };
     try {
-      await storage.updateEstimate(selectedEstimate.id, selectedEstimate);
+      await storage.updateEstimate(selectedEstimate.id, payload);
+      setSelectedEstimate(payload);
       setIsEditing(false);
     } catch (e: any) {
       console.error("Save Error:", e);
