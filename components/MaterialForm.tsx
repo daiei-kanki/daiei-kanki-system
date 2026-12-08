@@ -199,6 +199,17 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
       sourceUrl: formData.sourceUrl,
     };
 
+    if (currentData.costPrice > 0 && currentData.sellingPrice > 0 && currentData.sellingPrice < currentData.costPrice) {
+      const loss = currentData.costPrice - currentData.sellingPrice;
+      const ok = window.confirm(
+        `⚠️ 原価割れ（逆ザヤ）の確認\n\n` +
+        `品名: ${currentData.name || '(未設定)'}\n` +
+        `仕入値: ¥${currentData.costPrice.toLocaleString()} / 標準売値: ¥${currentData.sellingPrice.toLocaleString()}（1個あたり ¥${loss.toLocaleString()} の赤字）\n\n` +
+        `このまま保存してよろしいですか？（修正する場合は「キャンセル」を押してください）`
+      );
+      if (!ok) return;
+    }
+
     if (trimmedMfg && onUpdateManufacturers && !(settings?.manufacturers || []).includes(trimmedMfg)) {
       const nextMfgs = Array.from(new Set([...manufacturerOptions.map(m => m.name), trimmedMfg])).sort((a, b) => a.localeCompare(b, 'ja'));
       onUpdateManufacturers(nextMfgs).catch(console.error);
@@ -489,7 +500,7 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
                 <div className="ml-auto flex items-center gap-4">
                   <div className="flex flex-col items-end">
                     <span className="text-[10px] font-black text-slate-400 uppercase">想定粗利</span>
-                    <span className="text-sm font-black font-mono">¥{(Number(formData.sellingPrice) - Number(formData.costPrice)).toLocaleString()}</span>
+                    <span className={`text-sm font-black font-mono ${Number(formData.costPrice) > 0 && Number(formData.sellingPrice) < Number(formData.costPrice) ? 'text-rose-600' : ''}`}>¥{(Number(formData.sellingPrice) - Number(formData.costPrice)).toLocaleString()}</span>
                   </div>
                   <span className={`text-[10px] font-black px-3 py-1.5 rounded-xl uppercase tracking-widest ${((Number(formData.sellingPrice) - Number(formData.costPrice)) / Number(formData.sellingPrice)) < 0.1 ? 'bg-red-50 text-red-600 border border-red-100' : 'bg-emerald-50 text-emerald-600 border border-emerald-100'}`}>
                     {((1 - (Number(formData.costPrice) / (Number(formData.sellingPrice) || 1))) * 100).toFixed(1)}%
@@ -497,6 +508,12 @@ export const MaterialForm: React.FC<MaterialFormProps> = ({ onSave, onClose, ini
                 </div>
               )}
             </div>
+            {Number(formData.costPrice) > 0 && Number(formData.sellingPrice) > 0 && Number(formData.sellingPrice) < Number(formData.costPrice) && (
+              <div className="px-4 py-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs font-black text-rose-700 flex items-center justify-between gap-2">
+                <span>⚠️ 原価割れ（逆ザヤ）: 標準売値が仕入値を下回っています</span>
+                <span className="font-mono">赤字 -¥{(Number(formData.costPrice) - Number(formData.sellingPrice)).toLocaleString()} / {formData.unit || '単位'}</span>
+              </div>
+            )}
           </div>
 
           <div className="space-y-1.5">

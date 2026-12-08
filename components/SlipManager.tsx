@@ -946,13 +946,16 @@ const CartItemRow = React.memo(({
                                 {(item.appliedPrice ?? 0) <= 0 && !(item.name || '').includes('【調整品目】') && (
                                     <div className="text-rose-600 bg-rose-100 border border-rose-200 px-1.5 py-0.5 rounded mt-0.5">⚠️ 単価 ¥0（未設定）</div>
                                 )}
+                                {(item.costPrice || 0) > 0 && (item.appliedPrice ?? 0) > 0 && (item.appliedPrice ?? 0) < (item.costPrice || 0) && !(item.name || '').includes('【調整品目】') && (
+                                    <div className="text-rose-700 bg-amber-100 border border-rose-300 px-1.5 py-0.5 rounded mt-0.5">⚠️ 原価割れ（仕入 ¥{(item.costPrice || 0).toLocaleString()}）</div>
+                                )}
                             </div>
                             <input
                                 type="number"
                                 value={item.appliedPrice || 0}
                                 onChange={e => onUpdateCart(p => p.map(pi => pi.id === item.id ? { ...pi, appliedPrice: parseInt(e.target.value) || 0, _priceLocked: true } as any : pi))}
                                 onWheel={e => (e.target as HTMLElement).blur()}
-                                className={`w-full py-2 border rounded-xl text-center font-black outline-none focus:ring-2 no-spin-buttons ${(item.appliedPrice ?? 0) <= 0 && !(item.name || '').includes('【調整品目】') ? 'border-rose-400 bg-rose-50 text-rose-700 focus:ring-rose-400' : 'bg-slate-50 text-emerald-600 focus:ring-emerald-500'}`}
+                                className={`w-full py-2 border rounded-xl text-center font-black outline-none focus:ring-2 no-spin-buttons ${(item.appliedPrice ?? 0) <= 0 && !(item.name || '').includes('【調整品目】') ? 'border-rose-400 bg-rose-50 text-rose-700 focus:ring-rose-400' : ((item.costPrice || 0) > 0 && (item.appliedPrice ?? 0) > 0 && (item.appliedPrice ?? 0) < (item.costPrice || 0) && !(item.name || '').includes('【調整品目】')) ? 'border-amber-400 bg-amber-50 text-rose-700 focus:ring-amber-400' : 'bg-slate-50 text-emerald-600 focus:ring-emerald-500'}`}
                             />
                             <div className="flex items-center gap-1 mt-1">
                                 <button 
@@ -2001,6 +2004,21 @@ export const SlipManager: React.FC<{
                 );
                 if (!ok) return;
             }
+            // No.44: 原価割れ（売価 < 仕入値）の明細が含まれる場合に保存前確認を出す
+            const reverseMarginRows = cart.filter(i => (i.costPrice || 0) > 0 && (i.appliedPrice ?? 0) > 0 && (i.appliedPrice ?? 0) < (i.costPrice || 0) && !(i.name || '').includes('【調整品目】'));
+            if (reverseMarginRows.length > 0) {
+                const detail = reverseMarginRows.slice(0, 15).map(i => {
+                    const spec = [i.model, i.dimensions].filter(Boolean).join(' ');
+                    const loss = (i.costPrice || 0) - (i.appliedPrice ?? 0);
+                    return `・${i.name || '(名称未設定)'}${spec ? ` (${spec})` : ''} — 仕入: ¥${(i.costPrice || 0).toLocaleString()} ＞ 売価: ¥${(i.appliedPrice ?? 0).toLocaleString()}（赤字 ¥${loss.toLocaleString()}）`;
+                }).join('\n') + (reverseMarginRows.length > 15 ? `\n…他 ${reverseMarginRows.length - 15} 件` : '');
+                const ok = window.confirm(
+                    `⚠️ 原価割れ（逆ザヤ）の明細が ${reverseMarginRows.length} 件含まれています。\n\n` +
+                    `${detail}\n\n` +
+                    `単価を修正する場合は「キャンセル」を押してください。\n特値・値引き等でこのまま保存してよろしいですか？`
+                );
+                if (!ok) return;
+            }
         }
         savingLockRef.current = true;
         setIsSaving(true);
@@ -2316,6 +2334,24 @@ export const SlipManager: React.FC<{
                 `このまま確定すると ¥0 で仮納品書・請求書に載ります。\n` +
                 `単価を入れ直す場合は「キャンセル」を押し、出庫待ちの編集（鉛筆アイコン）から単価を入力してください。\n` +
                 `無償・先売上済などで本当に ¥0 のまま確定してよろしいですか？`
+            );
+            if (!ok) return;
+        }
+
+        // No.44: 出庫確定時にも原価割れ（売価 < 仕入値）を警告して知らせる
+        const reverseMarginDeliveryRows = confirmingOutbound.items
+            .map((i, idx) => ({ item: i, actual: actualQuantities[`${i.id}-${idx}`] ?? i.quantity }))
+            .filter(({ item, actual }) => actual > 0 && (item.costPrice || 0) > 0 && (item.appliedPrice ?? 0) > 0 && (item.appliedPrice ?? 0) < (item.costPrice || 0) && !(item.name || '').includes('【調整品目】'));
+        if (reverseMarginDeliveryRows.length > 0) {
+            const detail = reverseMarginDeliveryRows.slice(0, 15).map(({ item, actual }) => {
+                const spec = [item.model, item.dimensions].filter(Boolean).join(' ');
+                const loss = ((item.costPrice || 0) - (item.appliedPrice ?? 0)) * actual;
+                return `・${item.name || '(名称未設定)'}${spec ? ` (${spec})` : ''} — 仕入: ¥${(item.costPrice || 0).toLocaleString()} ＞ 売価: ¥${(item.appliedPrice ?? 0).toLocaleString()} × ${actual}（計 -¥${loss.toLocaleString()}）`;
+            }).join('\n') + (reverseMarginDeliveryRows.length > 15 ? `\n…他 ${reverseMarginDeliveryRows.length - 15} 件` : '');
+            const ok = window.confirm(
+                `⚠️ 原価割れ（逆ザヤ）アラート：仕入値を下回る単価の明細が ${reverseMarginDeliveryRows.length} 件あります。\n\n` +
+                `${detail}\n\n` +
+                `単価を修正する場合は「キャンセル」を押してください。\nこのまま仮納品書を確定してよろしいですか？`
             );
             if (!ok) return;
         }
@@ -3152,6 +3188,9 @@ export const SlipManager: React.FC<{
                                                     <span>{i.name}</span>
                                                     {(i.appliedPrice ?? 0) <= 0 && !(i.name || '').includes('【調整品目】') && (
                                                         <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200">⚠️ 単価 ¥0</span>
+                                                    )}
+                                                    {(i.costPrice || 0) > 0 && (i.appliedPrice ?? 0) > 0 && (i.appliedPrice ?? 0) < (i.costPrice || 0) && !(i.name || '').includes('【調整品目】') && (
+                                                        <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-100 text-rose-700 border border-rose-300">⚠️ 原価割れ (仕入 ¥{(i.costPrice || 0).toLocaleString()})</span>
                                                     )}
                                                 </div>
                                                 <div className="text-xs text-slate-600 font-bold font-mono tracking-tight">{i.model} {i.dimensions} <span className="text-slate-400 ml-1">(単価: ¥{(i.appliedPrice ?? 0).toLocaleString()})</span></div>

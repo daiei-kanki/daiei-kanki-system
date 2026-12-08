@@ -136,6 +136,21 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
             priceSavingRef.current = false;
             return;
         }
+        if ((item.costPrice || 0) > 0 && price < item.costPrice) {
+            const loss = item.costPrice - price;
+            priceSavingRef.current = true;
+            setEditingPriceId(null);
+            const ok = window.confirm(
+                `⚠️ 原価割れ（逆ザヤ）の確認\n\n` +
+                `${activeCustomer} 向け「${item.name}」\n` +
+                `仕入値: ¥${item.costPrice.toLocaleString()} / 設定単価: ¥${price.toLocaleString()}（赤字 ¥${loss.toLocaleString()}）\n\n` +
+                `このまま個別単価として保存してよろしいですか？`
+            );
+            if (!ok) {
+                priceSavingRef.current = false;
+                return;
+            }
+        }
         priceSavingRef.current = true;
         setEditingPriceId(null);
         try {
@@ -236,6 +251,26 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
                 const detail = blockedReasons.slice(0, 15).join('\n') + (blockedReasons.length > 15 ? `\n…他 ${blockedReasons.length - 15} 件` : '');
                 return alert(`エラー: 適用単価が0円以下または計算不能になる資材が ${blockedReasons.length} 件含まれているため保存を中止しました（既存の単価ルールは変更されていません）。\n該当資材のチェックを外してから再実行してください。\n\n${detail}`);
             }
+            const reverseMarginWarnings: string[] = [];
+            targetItems.forEach(item => {
+                if (!item.costPrice || item.costPrice <= 0) return;
+                const estPrice = targetMethod === 'fixed_price'
+                    ? rate
+                    : targetMethod === 'percent_of_list'
+                        ? Math.round((item.listPrice || 0) * (rate / 100))
+                        : Math.round(item.costPrice * (1 + (rate / 100)));
+                if (estPrice > 0 && estPrice < item.costPrice) {
+                    const spec = [item.model, item.dimensions].filter(Boolean).join(' ');
+                    reverseMarginWarnings.push(`・${item.name}${spec ? ` (${spec})` : ''}: 仕入 ¥${item.costPrice.toLocaleString()} ＞ 売価 ¥${estPrice.toLocaleString()}（赤字 ¥${(item.costPrice - estPrice).toLocaleString()}）`);
+                }
+            });
+            if (reverseMarginWarnings.length > 0) {
+                const warnDetail = reverseMarginWarnings.slice(0, 15).join('\n') + (reverseMarginWarnings.length > 15 ? `\n…他 ${reverseMarginWarnings.length - 15} 件` : '');
+                const okLoss = window.confirm(
+                    `⚠️ 原価割れ（逆ザヤ）になる資材が ${reverseMarginWarnings.length} 件含まれています。\n\n${warnDetail}\n\nこのまま ${activeCustomer} の個別単価ルールとして保存してよろしいですか？`
+                );
+                if (!okLoss) return;
+            }
             if (!window.confirm(`【確認】選択した${targetItems.length}件を、${activeCustomer}の個別単価ルールとして保存しますか？`)) return;
             setIsProcessing(true);
             try {
@@ -310,6 +345,24 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
         }
         if (updates.length === 0) {
             return alert("更新対象の資材がありません（定価または仕入値が0円の資材は対象外です）");
+        }
+        const stdReverseWarnings: string[] = [];
+        updates.forEach(u => {
+            const orig = selectedList.find(i => i.id === u.id);
+            if (!orig) return;
+            const nextCost = u.data.costPrice !== undefined ? u.data.costPrice : (orig.costPrice || 0);
+            const nextSell = u.data.sellingPrice !== undefined ? u.data.sellingPrice : (orig.sellingPrice || 0);
+            if (nextCost > 0 && nextSell > 0 && nextSell < nextCost) {
+                const spec = [orig.model, orig.dimensions].filter(Boolean).join(' ');
+                stdReverseWarnings.push(`・${orig.name}${spec ? ` (${spec})` : ''}: 仕入 ¥${nextCost.toLocaleString()} ＞ 売価 ¥${nextSell.toLocaleString()}（赤字 ¥${(nextCost - nextSell).toLocaleString()}）`);
+            }
+        });
+        if (stdReverseWarnings.length > 0) {
+            const warnDetail = stdReverseWarnings.slice(0, 15).join('\n') + (stdReverseWarnings.length > 15 ? `\n…他 ${stdReverseWarnings.length - 15} 件` : '');
+            const okLoss = window.confirm(
+                `⚠️ 原価割れ（逆ザヤ）になる資材が ${stdReverseWarnings.length} 件含まれています。\n\n${warnDetail}\n\nこのままマスター標準価格を更新してよろしいですか？`
+            );
+            if (!okLoss) return;
         }
         if (!window.confirm(`【ご注意】選択した${updates.length}件のマスター標準価格を上書き更新します。よろしいですか？`)) return;
 
@@ -595,10 +648,20 @@ export const MaterialTable: React.FC<MaterialTableProps> = ({
                                                     (標準: ¥{item.sellingPrice?.toLocaleString()})
                                                 </div>
                                             )}
-                                            <div className="text-[10px] font-bold text-emerald-600 mt-1">
-                                                利: ¥{(appliedPrice - (item.costPrice || 0)).toLocaleString()}
-                                                <span className="ml-1 opacity-70">({appliedPrice > 0 ? (((appliedPrice - (item.costPrice || 0)) / appliedPrice) * 100).toFixed(1) : '0.0'}%)</span>
-                                            </div>
+                                            {(() => {
+                                                const cost = item.costPrice || 0;
+                                                const profit = appliedPrice - cost;
+                                                const isReverseMargin = cost > 0 && appliedPrice > 0 && appliedPrice < cost;
+                                                return (
+                                                    <div className={`text-[10px] font-bold mt-1 flex items-center justify-end gap-1 ${isReverseMargin ? 'text-rose-600' : 'text-emerald-600'}`}>
+                                                        {isReverseMargin && <span className="px-1 py-0.5 rounded bg-rose-100 border border-rose-200 text-[9px] font-black">⚠️ 原価割れ</span>}
+                                                        <span>
+                                                            利: ¥{profit.toLocaleString()}
+                                                            <span className="ml-1 opacity-70">({appliedPrice > 0 ? ((profit / appliedPrice) * 100).toFixed(1) : '0.0'}%)</span>
+                                                        </span>
+                                                    </div>
+                                                );
+                                            })()}
                                         </div>
                                     </td>
                                     <td className="p-4"><div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity"><button onClick={() => onEdit(item)} className="p-2 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition-all" title="編集"><Edit2 size={16} /></button><button onClick={() => onAddToSlip(item, appliedPrice)} className="p-2 text-blue-500 hover:bg-blue-600 hover:text-white rounded-xl transition-all shadow-sm active:scale-95" title="伝票に追加"><Plus size={18} /></button></div></td>
