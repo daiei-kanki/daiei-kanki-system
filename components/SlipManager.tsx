@@ -1656,7 +1656,7 @@ export const SlipManager: React.FC<{
     const hasCheckedInitialCartRef = useRef<boolean>(false);
     const prevActiveModeRef = useRef<'sales' | 'return'>(activeMode);
     const isRecalcModalOpenRef = useRef<boolean>(false);
-    const recalcDismissBtnRef = useRef<HTMLButtonElement | null>(null);
+    const recalcFrameRef = useRef<HTMLDivElement | null>(null);
 
     const [recalcModal, setRecalcModalState] = useState<{
         reason: RecalcReason;
@@ -1679,18 +1679,23 @@ export const SlipManager: React.FC<{
             });
         } else {
             isRecalcModalOpenRef.current = Boolean(next);
-            if (next && document.activeElement instanceof HTMLElement && document.activeElement !== recalcDismissBtnRef.current) {
+            if (next && document.activeElement instanceof HTMLElement && !recalcFrameRef.current?.contains(document.activeElement)) {
                 document.activeElement.blur();
             }
             setRecalcModalState(next);
         }
     }, []);
 
+    const isRecalcOpen = recalcModal !== null;
     useEffect(() => {
-        if (recalcModal) {
-            recalcDismissBtnRef.current?.focus();
-        }
-    }, [recalcModal]);
+        if (!isRecalcOpen) return;
+        recalcFrameRef.current?.focus();
+        const t = window.setTimeout(() => {
+            const f = recalcFrameRef.current;
+            if (f && !f.contains(document.activeElement)) f.focus();
+        }, 0);
+        return () => window.clearTimeout(t);
+    }, [isRecalcOpen]);
 
     useEffect(() => {
         if (cart.length === 0) {
@@ -1756,6 +1761,7 @@ export const SlipManager: React.FC<{
     }, [buildRecalcRows, isRowMaintained]);
 
     const openRecalcModal = useCallback((targetCust: string, targetSiteVal: string, reason: RecalcReason) => {
+        if (isRecalcModalOpenRef.current) return;
         if (cart.length === 0 || activeMode !== 'sales' || editingSlipId || reslipToDeleteId) return;
         const rows = buildRecalcRows(targetCust, targetSiteVal);
         if (rows.length === 0) {
@@ -1813,7 +1819,7 @@ export const SlipManager: React.FC<{
         setRecalcModal(null);
     }, [recalcModal, onUpdateCart, markRowsMaintained, setRecalcModal]);
 
-    const promptRecalcIfScopeChanged = useCallback((nextCustomer: string, nextSite: string, reason: 'customer_change' | 'site_change') => {
+    const promptRecalcIfScopeChanged = useCallback((nextCustomer: string, nextSite: string, reason: 'customer_change' | 'site_change' | 'save_check') => {
         // 確認窓が開いている間は作り直さず、lastCheckedScopeRef も進めない（閉じた後に保存前チェック等が拾う）
         if (isRecalcModalOpenRef.current) return;
         const trimmedCust = nextCustomer.trim();
@@ -1858,6 +1864,7 @@ export const SlipManager: React.FC<{
     useEffect(() => {
         const prevMode = prevActiveModeRef.current;
         prevActiveModeRef.current = activeMode;
+        if (isRecalcModalOpenRef.current) return;
         if (prevMode === 'return' && activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && customerName.trim()) {
             lastCheckedScopeRef.current = makeRecalcScopeKey(customerName, siteName);
             const unverified = getUnverifiedUnlockedRows(customerName, siteName);
@@ -3044,7 +3051,13 @@ export const SlipManager: React.FC<{
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
             {recalcModal && (
                 <div className="fixed inset-0 z-[130] bg-slate-900/75 flex items-center justify-center p-4">
-                    <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+                    <div
+                        ref={recalcFrameRef}
+                        tabIndex={-1}
+                        role="dialog"
+                        aria-modal="true"
+                        className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden focus:outline-none"
+                    >
                         <div className="p-5 border-b bg-blue-50/70 flex justify-between items-center">
                             <div>
                                 <h3 className="font-black text-slate-900 text-base">
@@ -3131,7 +3144,6 @@ export const SlipManager: React.FC<{
                         </div>
                         <div className="p-4 border-t bg-slate-50 flex gap-3">
                             <button
-                                ref={recalcDismissBtnRef}
                                 type="button"
                                 onClick={handleDismissRecalcModal}
                                 className="flex-1 py-3 rounded-2xl border bg-white font-black text-xs text-slate-600 hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -3459,7 +3471,7 @@ export const SlipManager: React.FC<{
                     )}
                 </>
             )}
-            <div className="bg-white rounded-[3rem] shadow-2xl w-full max-w-6xl h-[92vh] flex flex-col overflow-hidden">
+            <div inert={Boolean(recalcModal)} className="bg-white rounded-[3rem] shadow-2xl w-full max-w-6xl h-[92vh] flex flex-col overflow-hidden">
                 <div className="p-6 border-b flex justify-between items-center bg-slate-50/50">
                     <div className="flex items-center gap-4">
                         <div className={`w-12 h-12 ${initialTab === 'history' ? 'bg-emerald-100 text-emerald-600' : 'bg-blue-100 text-blue-600'} rounded-2xl flex items-center justify-center shadow-sm`}>
@@ -3497,7 +3509,7 @@ export const SlipManager: React.FC<{
                             <div className="lg:col-span-2 space-y-4">
                                 <div className="bg-white p-8 rounded-[2.5rem] border shadow-sm space-y-6">
                                     <div className="grid grid-cols-2 gap-4">
-                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} onBlur={e => { setShowSuggestions(false); if (justPickedCustomerRef.current) { justPickedCustomerRef.current = false; return; } promptRecalcIfScopeChanged(e.target.value, siteName, 'customer_change'); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onMouseDown={() => { justPickedCustomerRef.current = true; setCustomerName(c.name); setShowSuggestions(false); promptRecalcIfScopeChanged(c.name, siteName, 'customer_change'); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
+                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} onBlur={e => { setShowSuggestions(false); if (justPickedCustomerRef.current) { justPickedCustomerRef.current = false; return; } const isGoingToSave = Boolean((e.relatedTarget as HTMLElement | null)?.closest?.('[data-save-slip-btn="true"]')); promptRecalcIfScopeChanged(e.target.value, siteName, isGoingToSave ? 'save_check' : 'customer_change'); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onMouseDown={() => { justPickedCustomerRef.current = true; setCustomerName(c.name); setShowSuggestions(false); promptRecalcIfScopeChanged(c.name, siteName, 'customer_change'); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
                                         <div className="relative">
                                             <label className={`text-[10px] font-black uppercase tracking-widest mb-1 block ${activeMode === 'return' ? 'text-rose-500' : 'text-slate-400'}`}>
                                                 現場名 {activeMode === 'return' && <span className="text-rose-500 normal-case font-bold">（返品時は必ず選択）</span>}
@@ -3514,7 +3526,8 @@ export const SlipManager: React.FC<{
                                                             justPickedSiteRef.current = false;
                                                             return;
                                                         }
-                                                        promptRecalcIfScopeChanged(customerName, e.target.value, 'site_change');
+                                                        const isGoingToSave = Boolean((e.relatedTarget as HTMLElement | null)?.closest?.('[data-save-slip-btn="true"]'));
+                                                        promptRecalcIfScopeChanged(customerName, e.target.value, isGoingToSave ? 'save_check' : 'site_change');
                                                     }}
                                                     className={`w-full pl-8 pr-4 py-3 bg-slate-50 border-2 rounded-2xl font-bold focus:outline-none transition-all ${activeMode === 'return' ? 'border-rose-200 focus:ring-2 focus:ring-rose-400 focus:border-rose-400' : 'border-slate-200 focus:ring-2 focus:ring-blue-500'}`}
                                                     placeholder={activeMode === 'return' ? "現場名を検索・選択..." : "一般・共通"} 
@@ -3794,7 +3807,7 @@ export const SlipManager: React.FC<{
                             </div>
                             <div className="bg-white p-8 rounded-[2.5rem] border flex flex-col gap-6 shadow-xl sticky top-0 h-fit">
                                 <h3 className="font-black border-b pb-4 text-slate-700 uppercase tracking-widest text-xs">出庫アクション</h3>
-                                <button onClick={handleSave} disabled={isSaving || cart.length === 0} className={`w-full py-5 ${activeMode === 'return' ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-200' : 'bg-blue-600 hover:bg-blue-700 shadow-blue-200'} text-white font-black rounded-2xl shadow-2xl transition-all active:scale-95 disabled:bg-slate-300 uppercase tracking-widest text-sm`}>
+                                <button data-save-slip-btn="true" onClick={handleSave} disabled={isSaving || cart.length === 0} className={`w-full py-5 ${activeMode === 'return' ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-200' : 'bg-blue-600 hover:bg-blue-700 shadow-blue-200'} text-white font-black rounded-2xl shadow-2xl transition-all active:scale-95 disabled:bg-slate-300 uppercase tracking-widest text-sm`}>
                                     {isSaving ? <Loader2 className="animate-spin mx-auto" /> : (editingSlipId ? '修正内容で確定' : (activeMode === 'return' ? '返品伝票を保存' : '出庫伝票を保存'))}
                                 </button>
                                 {editingSlipId ? (
