@@ -730,6 +730,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
   const [selectedEstimate, setSelectedEstimate] = useState<Estimate | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isCustomCustomerMode, setIsCustomCustomerMode] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | EstimateStatus>('all');
   const [isLoading, setIsLoading] = useState(true);
@@ -834,6 +835,30 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
 
   const isNewDraft = Boolean(selectedEstimate && !selectedEstimate.id);
 
+  const sortedCustomers = useMemo(
+    () => [...customers].sort((a, b) => a.name.localeCompare(b.name, 'ja')),
+    [customers]
+  );
+
+  const findCustomerForEstimate = useCallback((est: Estimate | null): Customer | undefined => {
+    if (!est) return undefined;
+    if (est.customerId) {
+      const byId = customers.find(c => c.id === est.customerId);
+      if (byId) return byId;
+    }
+    const name = (est.customerName || '').trim();
+    if (!name) return undefined;
+    const byExact = customers.find(c => c.name === name);
+    if (byExact) return byExact;
+    const norm = normalizeForSearch(name);
+    return customers.find(c => normalizeForSearch(c.name) === norm);
+  }, [customers]);
+
+  const linkedCustomer = useMemo(
+    () => (isCustomCustomerMode ? undefined : findCustomerForEstimate(selectedEstimate)),
+    [isCustomCustomerMode, findCustomerForEstimate, selectedEstimate]
+  );
+
   const normalizeItemsForCompare = (items: SlipItem[] = []) =>
     items
       .filter(i => Boolean(i.name?.trim() || i.model?.trim() || i.dimensions?.trim() || safeNumber(i.quantity) !== 0 || safeNumber(i.appliedPrice) !== 0))
@@ -896,6 +921,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       slipNumber: `EST-${generateId().slice(0, 6).toUpperCase()}`
     };
     setSelectedEstimate(newDraft);
+    setIsCustomCustomerMode(false);
     setIsEditing(true);
   };
 
@@ -917,6 +943,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
     if (saved) {
       setSelectedEstimate({ ...saved, items: padItems(saved.items) });
     }
+    setIsCustomCustomerMode(false);
     setIsEditing(false);
   };
 
@@ -926,6 +953,8 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       if (!window.confirm('編集中の内容は保存されていません。破棄して別の見積を開きますか？')) return;
     }
     setSelectedEstimate({ ...e, items: padItems(e.items) });
+    const matched = findCustomerForEstimate(e);
+    setIsCustomCustomerMode(Boolean((e.customerName || '').trim() && !matched));
     setIsEditing(false);
   };
 
@@ -1020,9 +1049,22 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       );
       if (!okTotalNeg) return;
     }
+    const matchedCustomer = isCustomCustomerMode
+      ? undefined
+      : (selectedEstimate.customerId
+        ? customers.find(c => c.id === selectedEstimate.customerId)
+        : customers.find(c => c.name === trimmedCustomer || normalizeForSearch(c.name) === normalizeForSearch(trimmedCustomer)));
+    const trimmedSite = (selectedEstimate.constructionName || '').trim();
+    const matchedSite = matchedCustomer?.sites?.find(
+      s => (selectedEstimate.siteId && s.id === selectedEstimate.siteId) || s.name === trimmedSite
+    );
+
     const payload: Estimate = {
       ...selectedEstimate,
-      customerName: trimmedCustomer,
+      customerId: matchedCustomer ? matchedCustomer.id : '',
+      customerName: matchedCustomer ? matchedCustomer.name : trimmedCustomer,
+      siteId: matchedSite ? matchedSite.id : '',
+      constructionName: trimmedSite,
       items: cleanedItems,
       totalAmount: total,
       taxAmount: tax,
@@ -1233,10 +1275,81 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                     {/* Edit panel with cover meta */}
                     <div className="bg-white rounded-2xl shadow-xl border border-slate-200 p-6" style={{ width: '210mm' }}>
                       <div className="grid grid-cols-2 gap-4 mb-4 text-xs">
-                        <div><label className="block text-slate-500 font-bold mb-1">顧客名</label>
-                          <input value={selectedEstimate.customerName} onChange={e => handleUpdateMeta({ customerName: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 font-bold" /></div>
-                        <div><label className="block text-slate-500 font-bold mb-1">現場名</label>
-                          <input value={selectedEstimate.constructionName || ''} onChange={e => handleUpdateMeta({ constructionName: e.target.value })} className="w-full border rounded-lg px-2 py-1.5 font-bold" /></div>
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-slate-500 font-bold">顧客名（台帳から選択）</label>
+                            {linkedCustomer ? (
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700">台帳紐付済</span>
+                            ) : (
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-100 text-amber-700">台帳未登録（スポット）</span>
+                            )}
+                          </div>
+                          <select
+                            value={isCustomCustomerMode ? '__custom__' : (linkedCustomer?.id || '')}
+                            onChange={e => {
+                              const val = e.target.value;
+                              if (val === '__custom__') {
+                                setIsCustomCustomerMode(true);
+                                handleUpdateMeta({ customerId: '', siteId: '' });
+                                return;
+                              }
+                              const picked = sortedCustomers.find(c => c.id === val);
+                              setIsCustomCustomerMode(false);
+                              if (picked) {
+                                handleUpdateMeta({ customerId: picked.id, customerName: picked.name, siteId: '' });
+                              } else {
+                                handleUpdateMeta({ customerId: '', customerName: '', siteId: '' });
+                              }
+                            }}
+                            className="w-full border rounded-lg px-2 py-1.5 font-bold bg-white"
+                          >
+                            <option value="">-- 顧客台帳から選択 --</option>
+                            {sortedCustomers.map(c => (
+                              <option key={c.id} value={c.id}>{c.name}</option>
+                            ))}
+                            <option value="__custom__">＋ 台帳外の顧客を手入力（スポット見積）</option>
+                          </select>
+                          {isCustomCustomerMode && (
+                            <input
+                              value={selectedEstimate.customerName}
+                              onChange={e => handleUpdateMeta({ customerName: e.target.value, customerId: '', siteId: '' })}
+                              placeholder="スポット顧客名を入力..."
+                              className="w-full border border-amber-300 bg-amber-50/40 rounded-lg px-2 py-1.5 font-bold mt-1.5"
+                            />
+                          )}
+                        </div>
+                        <div>
+                          <label className="block text-slate-500 font-bold mb-1">現場名</label>
+                          {linkedCustomer && (linkedCustomer.sites || []).filter(s => !s.isClosed).length > 0 && (
+                            <select
+                              value={linkedCustomer.sites?.find(s => s.id === selectedEstimate.siteId || s.name === selectedEstimate.constructionName)?.id || ''}
+                              onChange={e => {
+                                const pickedSite = linkedCustomer.sites?.find(s => s.id === e.target.value);
+                                if (pickedSite) {
+                                  handleUpdateMeta({ siteId: pickedSite.id, constructionName: pickedSite.name });
+                                } else {
+                                  handleUpdateMeta({ siteId: '' });
+                                }
+                              }}
+                              className="w-full border rounded-lg px-2 py-1 text-[11px] font-bold bg-slate-50 mb-1.5"
+                            >
+                              <option value="">-- 登録済み現場から選ぶ（任意） --</option>
+                              {(linkedCustomer.sites || []).filter(s => !s.isClosed).map(s => (
+                                <option key={s.id} value={s.id}>{s.name}</option>
+                              ))}
+                            </select>
+                          )}
+                          <input
+                            value={selectedEstimate.constructionName || ''}
+                            onChange={e => {
+                              const nextSiteName = e.target.value;
+                              const matchedSite = linkedCustomer?.sites?.find(s => s.name === nextSiteName.trim());
+                              handleUpdateMeta({ constructionName: nextSiteName, siteId: matchedSite ? matchedSite.id : '' });
+                            }}
+                            placeholder="現場名を入力（または上から選択）"
+                            className="w-full border rounded-lg px-2 py-1.5 font-bold"
+                          />
+                        </div>
                         <div><label className="block text-slate-500 font-bold mb-1">見積日</label>
                           <input type="date" value={selectedEstimate.date} onChange={e => handleUpdateMeta({ date: e.target.value })} className="w-full border rounded-lg px-2 py-1.5" /></div>
                         <div><label className="block text-slate-500 font-bold mb-1">有効期限</label>
@@ -1261,7 +1374,16 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                   {/* View mode control bar */}
                   <div className="no-print bg-white p-2 sm:p-4 rounded-xl sm:rounded-2xl shadow-xl sticky top-2 sm:top-4 z-10 border border-slate-200 flex gap-2 flex-wrap justify-between items-center" style={{ width: `calc(210mm * ${previewScale})`, minWidth: '280px' }}>
                     <div className="flex flex-wrap gap-2 items-center">
-                      <button onClick={() => setIsEditing(true)} className="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 hover:bg-slate-800 shadow-md"><Edit3 size={16} /> 編集</button>
+                      <button
+                        onClick={() => {
+                          const matched = findCustomerForEstimate(selectedEstimate);
+                          setIsCustomCustomerMode(Boolean((selectedEstimate.customerName || '').trim() && !matched));
+                          setIsEditing(true);
+                        }}
+                        className="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 hover:bg-slate-800 shadow-md"
+                      >
+                        <Edit3 size={16} /> 編集
+                      </button>
                       <button
                         onClick={handleAdoptAndConvert}
                         disabled={selectedEstimate.status === 'converted' || selectedEstimate.status === 'rejected'}
