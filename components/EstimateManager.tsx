@@ -21,6 +21,13 @@ const DEFAULT_COMPANY_INFO: AppSettings = {
   ]
 };
 
+const ESTIMATE_STATUS_META: Record<EstimateStatus, { label: string; cls: string }> = {
+  pending: { label: '見積中', cls: 'bg-amber-100 text-amber-700' },
+  accepted: { label: '採用', cls: 'bg-emerald-100 text-emerald-700' },
+  converted: { label: '伝票変換済', cls: 'bg-blue-100 text-blue-700' },
+  rejected: { label: '失注', cls: 'bg-slate-200 text-slate-600' },
+};
+
 const isEstimateExpired = (validUntil?: string): boolean => {
   if (!validUntil || !/^\d{4}-\d{2}-\d{2}$/.test(validUntil)) return false;
   return validUntil < getTodayJSTString();
@@ -650,6 +657,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
   const [selectedEstimate, setSelectedEstimate] = useState<Estimate | null>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | EstimateStatus>('all');
   const [isLoading, setIsLoading] = useState(true);
   const [isAIScanning, setIsAIScanning] = useState(false);
   const [previewScale, setPreviewScale] = useState(1);
@@ -685,8 +693,11 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
 
   const filteredEstimates = useMemo(() => {
     const q = searchQuery.toLowerCase();
-    return estimates.filter(e => e.customerName.toLowerCase().includes(q) || (e.constructionName || '').toLowerCase().includes(q));
-  }, [estimates, searchQuery]);
+    return estimates.filter(e => {
+      if (statusFilter !== 'all' && e.status !== statusFilter) return false;
+      return e.customerName.toLowerCase().includes(q) || (e.constructionName || '').toLowerCase().includes(q);
+    });
+  }, [estimates, searchQuery, statusFilter]);
 
   const recalculate = useCallback((items: SlipItem[], meta: Partial<Estimate>) => {
     const total = items.reduce((s, i) => s + Math.round((i.appliedPrice || 0) * (i.quantity || 0)), 0);
@@ -810,8 +821,32 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
     }
   };
 
+  const handleChangeStatus = async (nextStatus: EstimateStatus) => {
+    if (!selectedEstimate?.id) return;
+    if (selectedEstimate.status === 'converted') {
+      alert('すでに伝票変換済みの見積ステータスは変更できません。');
+      return;
+    }
+    const label = ESTIMATE_STATUS_META[nextStatus].label;
+    if (!window.confirm(`この見積のステータスを「${label}」に変更しますか？`)) return;
+    try {
+      await storage.updateEstimate(selectedEstimate.id, { status: nextStatus });
+      setSelectedEstimate(prev => prev ? { ...prev, status: nextStatus } : null);
+    } catch (e: any) {
+      alert(`ステータスの更新に失敗しました: ${e?.message || '不明なエラー'}`);
+    }
+  };
+
   const handleAdoptAndConvert = async () => {
     if (!selectedEstimate || !onConvertToSlip) return;
+    if (selectedEstimate.status === 'converted') {
+      alert('この見積はすでに伝票へ変換済みです（二重変換はできません）。');
+      return;
+    }
+    if (selectedEstimate.status === 'rejected') {
+      alert('失注の見積はそのまま伝票へ変換できません。必要な場合は「見積中へ戻す」を実行してから変換してください。');
+      return;
+    }
     if (isEstimateExpired(selectedEstimate.validUntil)) {
       const okExpired = window.confirm(
         `⚠️ 有効期限切れの見積です（有効期限: ${selectedEstimate.validUntil}）\n\n` +
@@ -820,8 +855,9 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       );
       if (!okExpired) return;
     }
-    if (window.confirm('この見積を「採用」として確定し、伝票作成カートへ連携しますか？')) {
-      await storage.updateEstimate(selectedEstimate.id, { status: 'accepted' });
+    if (window.confirm('この見積を「伝票変換済」として確定し、伝票作成カートへ連携しますか？')) {
+      await storage.updateEstimate(selectedEstimate.id, { status: 'converted' });
+      setSelectedEstimate(prev => prev ? { ...prev, status: 'converted' } : null);
       const validItems = selectedEstimate.items.filter(i => i.name.trim() !== '');
       onConvertToSlip(validItems, selectedEstimate.customerName, selectedEstimate.constructionName);
       onClose();
@@ -887,6 +923,18 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                 <Search className="absolute left-3 top-2.5 text-slate-400" size={16} />
                 <input value={searchQuery} onChange={e => setSearchQuery(e.target.value)} placeholder="顧客・現場名で検索..." className="w-full pl-10 pr-4 py-1.5 sm:py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm font-bold outline-none focus:ring-2 focus:ring-amber-500 transition-all" />
               </div>
+              <div className="flex flex-wrap gap-1">
+                {(['all', 'pending', 'accepted', 'converted', 'rejected'] as const).map(st => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-black transition-all ${statusFilter === st ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-500 hover:bg-slate-200'}`}
+                  >
+                    {st === 'all' ? 'すべて' : ESTIMATE_STATUS_META[st].label}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="flex-1 overflow-y-auto p-2 sm:p-4 space-y-2 sm:space-y-3">
               {filteredEstimates.map(e => (
@@ -902,7 +950,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                       {isEstimateExpired(e.validUntil) && (
                         <span className="text-[8px] sm:text-[9px] font-black px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700">期限切れ</span>
                       )}
-                      <span className={`text-[8px] sm:text-[9px] font-black px-1.5 sm:px-2 py-0.5 rounded-full uppercase ${e.status === 'accepted' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>{e.status === 'accepted' ? '採用' : '見積中'}</span>
+                      <span className={`text-[8px] sm:text-[9px] font-black px-1.5 sm:px-2 py-0.5 rounded-full uppercase ${(ESTIMATE_STATUS_META[e.status] || ESTIMATE_STATUS_META.pending).cls}`}>{(ESTIMATE_STATUS_META[e.status] || ESTIMATE_STATUS_META.pending).label}</span>
                     </div>
                   </div>
                   <h4 className="font-black text-slate-900 text-xs sm:text-sm truncate">{e.customerName}</h4>
@@ -966,9 +1014,33 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                 <div className="flex flex-col items-center gap-6 w-full py-8" style={{ minWidth: `calc(210mm * ${previewScale} + 64px)` }}>
                   {/* View mode control bar */}
                   <div className="no-print bg-white p-2 sm:p-4 rounded-xl sm:rounded-2xl shadow-xl sticky top-2 sm:top-4 z-10 border border-slate-200 flex gap-2 flex-wrap justify-between items-center" style={{ width: `calc(210mm * ${previewScale})`, minWidth: '280px' }}>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2 items-center">
                       <button onClick={() => setIsEditing(true)} className="bg-slate-900 text-white px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 hover:bg-slate-800 shadow-md"><Edit3 size={16} /> 編集</button>
-                      <button onClick={handleAdoptAndConvert} className="bg-emerald-600 text-white px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg hover:bg-emerald-700"><ShoppingCart size={16} /> 採用・伝票へ</button>
+                      <button
+                        onClick={handleAdoptAndConvert}
+                        disabled={selectedEstimate.status === 'converted' || selectedEstimate.status === 'rejected'}
+                        className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg transition-all ${selectedEstimate.status === 'converted' || selectedEstimate.status === 'rejected' ? 'bg-slate-200 text-slate-500 cursor-not-allowed shadow-none' : 'bg-emerald-600 text-white hover:bg-emerald-700'}`}
+                      >
+                        <ShoppingCart size={16} /> {selectedEstimate.status === 'converted' ? '伝票変換済' : '採用・伝票へ'}
+                      </button>
+                      {selectedEstimate.status !== 'converted' && selectedEstimate.status !== 'rejected' && (
+                        <button
+                          type="button"
+                          onClick={() => handleChangeStatus('rejected')}
+                          className="px-3 py-2 rounded-xl text-xs font-black bg-slate-100 text-slate-600 border border-slate-200 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 flex items-center gap-1"
+                        >
+                          <XCircle size={14} /> 失注
+                        </button>
+                      )}
+                      {selectedEstimate.status === 'rejected' && (
+                        <button
+                          type="button"
+                          onClick={() => handleChangeStatus('pending')}
+                          className="px-3 py-2 rounded-xl text-xs font-black bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 flex items-center gap-1"
+                        >
+                          <RotateCcw size={14} /> 見積中へ戻す
+                        </button>
+                      )}
                     </div>
                     <div className="flex gap-2 items-center">
                       <div className="flex items-center gap-1 bg-slate-100 px-2 py-1 rounded-xl border border-slate-200">
