@@ -5,7 +5,7 @@ import { FEATURE_FLAGS, FEATURE_DISABLED_MESSAGES } from '../config/featureFlags
 import { X, Trash2, Printer, FileText, ShoppingCart, Save, HardHat, Loader2, Edit3, FileOutput, CheckSquare, Square, Search, MapPin, Clock, Users, Info, RotateCcw, AlertTriangle, ArrowRight, Package, Layers, Check, PlusCircle, Calculator, History, Archive, FileStack, ChevronDown, ChevronRight, Building2, Eye, EyeOff, Calendar, User, UserCheck, Camera, Sparkles, Plus, Minus, MessageSquare, Edit2, LayoutGrid, FileSearch, Database, Mail, GripVertical } from 'lucide-react';
 import * as storage from '../services/firebaseService';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
-import { normalizeForSearch, filterAndSortItems, getAppliedPrice, naturalCompare, getTodayJSTString, getTodayJSTMonthString, getJSTDateTimeParts } from '../services/searchUtils';
+import { normalizeForSearch, filterAndSortItems, getAppliedPrice, naturalCompare, getTodayJSTString, getTodayJSTMonthString, getJSTDateTimeParts, getBillingPeriod } from '../services/searchUtils';
 import { parseReturnMemo } from '../services/geminiService';
 
 import { AppSettings } from '../types';
@@ -2161,7 +2161,7 @@ export const SlipManager: React.FC<{
                 const getBillingMonthForDate = (dStr: string) => {
                     if (!dStr || !/^\d{4}-\d{2}-\d{2}$/.test(dStr)) return '';
                     const [dy, dm, dd] = dStr.split('-').map(Number);
-                    if (cDay === 99 || dd <= cDay) {
+                    if (cDay === 99 || cDay >= 31 || dd <= cDay) {
                         return `${dy}-${String(dm).padStart(2, '0')}`;
                     }
                     const [ny, nm] = dm === 12 ? [dy + 1, 1] : [dy, dm + 1];
@@ -2481,24 +2481,7 @@ export const SlipManager: React.FC<{
     const handleInvoiceIssuance = async (cName: string, targetSite: string | null, _passedSlips: Slip[]) => {
         const matchedCustomer = findCustomerByName(cName);
         const closingDay = matchedCustomer?.closingDay || 99;
-        const [y, m] = targetMonth.split('-').map(Number);
-        
-        // 発行日（締日）の計算
-        const lastDayOfMonth = new Date(y, m, 0).getDate();
-        const invoiceDay = (closingDay === 99 || closingDay > lastDayOfMonth) ? lastDayOfMonth : closingDay;
-        const calculatedInvoiceDate = `${y}-${String(m).padStart(2, '0')}-${String(invoiceDay).padStart(2, '0')}`;
-
-        let start: string, end: string;
-        if (closingDay === 99) {
-            start = `${y}-${String(m).padStart(2, '0')}-01`;
-            end = `${y}-${String(m).padStart(2, '0')}-${String(lastDayOfMonth).padStart(2, '0')}`;
-        } else {
-            const [py, pm] = m === 1 ? [y - 1, 12] : [y, m - 1];
-            const pLastDay = new Date(py, pm, 0).getDate();
-            const startDay = Math.min(closingDay + 1, pLastDay);
-            start = `${py}-${String(pm).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
-            end = `${y}-${String(m).padStart(2, '0')}-${String(closingDay).padStart(2, '0')}`;
-        }
+        const { start, end, invoiceDate: calculatedInvoiceDate } = getBillingPeriod(targetMonth, closingDay);
         // 履歴検索欄のキーワード残りに左右されないよう、対象顧客の全確定伝票(archivedSlips)からcustomerId優先で集計
         const allSlipsForCustomer = archivedSlips.filter(s => isSlipMatchingCustomer(s, cName, matchedCustomer));
         const validSlips = allSlipsForCustomer.filter(s => {
@@ -2979,18 +2962,7 @@ export const SlipManager: React.FC<{
             const customer = findCustomerForSlip(s);
             const closingDay = customer?.closingDay || 99;
             const canonicalCustomerName = customer?.name || s.customerName;
-            
-            let start: string, end: string;
-            if (closingDay === 99) {
-                start = `${y}-${String(m).padStart(2, '0')}-01`;
-                end = `${y}-${String(m).padStart(2, '0')}-31`;
-            } else {
-                const [py, pm] = m === 1 ? [y - 1, 12] : [y, m - 1];
-                const pLastDay = new Date(py, pm, 0).getDate();
-                const startDay = Math.min(closingDay + 1, pLastDay);
-                start = `${py}-${String(pm).padStart(2, '0')}-${String(startDay).padStart(2, '0')}`;
-                end = `${y}-${String(m).padStart(2, '0')}-${String(closingDay).padStart(2, '0')}`;
-            }
+            const { start, end } = getBillingPeriod(targetMonth, closingDay);
 
             const hasItems = Array.isArray(s.items) && s.items.length > 0;
             const periodItems = s.type === 'return'

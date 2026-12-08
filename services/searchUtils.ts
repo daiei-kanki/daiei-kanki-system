@@ -63,6 +63,43 @@ export const getJSTDateTimeParts = (d: Date = new Date()) => {
     };
 };
 
+/**
+ * 対象月(YYYY-MM)と締め日(1-31 または 99=末日)から、重複・抜けのない締め期間 { start, end, invoiceDate } を返します。
+ * No.50: 締め日28〜31日の顧客で前月が短い場合でも、前月締日の翌日（＝当月1日）から開始し二重計上を防止します。
+ */
+export const getBillingPeriod = (targetMonth: string, rawClosingDay?: number): { start: string; end: string; invoiceDate: string } => {
+    const [y, m] = targetMonth.split('-').map(Number);
+    const closingDay = rawClosingDay || 99;
+    const lastDayOfMonth = new Date(y, m, 0).getDate();
+    const mm = String(m).padStart(2, '0');
+
+    if (closingDay === 99 || closingDay >= 31) {
+        const end = `${y}-${mm}-${String(lastDayOfMonth).padStart(2, '0')}`;
+        return {
+            start: `${y}-${mm}-01`,
+            end,
+            invoiceDate: end
+        };
+    }
+
+    const endDay = Math.min(closingDay, lastDayOfMonth);
+    const end = `${y}-${mm}-${String(endDay).padStart(2, '0')}`;
+
+    const [py, pm] = m === 1 ? [y - 1, 12] : [y, m - 1];
+    const pLastDay = new Date(py, pm, 0).getDate();
+    const prevEndDay = Math.min(closingDay, pLastDay);
+
+    let start: string;
+    if (prevEndDay >= pLastDay) {
+        // 前月締め日が前月末日と一致する場合、翌日は当月1日（前月末日に丸めない）
+        start = `${y}-${mm}-01`;
+    } else {
+        start = `${py}-${String(pm).padStart(2, '0')}-${String(prevEndDay + 1).padStart(2, '0')}`;
+    }
+
+    return { start, end, invoiceDate: end };
+};
+
 const extractNaturalChunks = (s: string): (string | number)[] => {
     let cached = naturalChunksCache.get(s);
     if (cached !== undefined) return cached;
