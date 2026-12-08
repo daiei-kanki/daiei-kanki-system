@@ -1,9 +1,14 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AppSettings, BankInfo } from '../types';
-import { X, Save, Plus, Trash2, Building2, MapPin, Phone, Printer, Mail, Landmark, Loader2, ShieldAlert, KeyRound } from 'lucide-react';
+import { X, Save, Plus, Trash2, Building2, MapPin, Phone, Printer, Mail, Landmark, Loader2, ShieldAlert, KeyRound, RefreshCw } from 'lucide-react';
 import * as storage from '../services/firebaseService';
 import { toHalfWidthAccountNumber } from '../services/searchUtils';
+
+const SETTINGS_EDIT_FIELDS: (keyof AppSettings)[] = [
+    'companyName', 'postalCode', 'address', 'phone', 'fax', 'email', 'invoiceNumber',
+    'adminPassword', 'securityQuestion', 'securityAnswer', 'banks'
+];
 
 interface SettingsManagerProps {
     settings: AppSettings | null;
@@ -23,37 +28,133 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
         banks: []
     });
     const [isSaving, setIsSaving] = useState(false);
+    const [isDirty, setIsDirty] = useState(false);
+    const [remoteUpdatedNotice, setRemoteUpdatedNotice] = useState(false);
+    const hasInitializedRef = useRef(false);
+    const baseUpdatedAtRef = useRef<number | undefined>(undefined);
+    const baseSnapshotRef = useRef<Partial<AppSettings> | undefined>(undefined);
+
+    const pickEditableSnapshot = (s: AppSettings): Partial<AppSettings> => ({
+        companyName: s.companyName,
+        postalCode: s.postalCode,
+        address: s.address,
+        phone: s.phone,
+        fax: s.fax,
+        email: s.email,
+        invoiceNumber: s.invoiceNumber,
+        adminPassword: s.adminPassword,
+        securityQuestion: s.securityQuestion,
+        securityAnswer: s.securityAnswer,
+        banks: s.banks || []
+    });
 
     const hasFullWidthBankNumber = (settings?.banks || []).some(
         b => b.accountNumber && b.accountNumber !== toHalfWidthAccountNumber(b.accountNumber)
     );
 
+    const buildFormFromSettings = (s: AppSettings): AppSettings => ({
+        ...s,
+        banks: (s.banks || []).map(b => ({
+            ...b,
+            accountNumber: toHalfWidthAccountNumber(b.accountNumber)
+        }))
+    });
+
+    const updateFormField = (patch: Partial<AppSettings>) => {
+        setIsDirty(true);
+        setFormData(prev => ({ ...prev, ...patch }));
+    };
+
     useEffect(() => {
-        if (settings) {
-            setFormData({
-                ...settings,
-                banks: (settings.banks || []).map(b => ({
-                    ...b,
-                    accountNumber: toHalfWidthAccountNumber(b.accountNumber)
-                }))
-            });
+        if (!settings) return;
+        const incomingUpdatedAt = (settings as any).updatedAt as number | undefined;
+        if (!hasInitializedRef.current) {
+            hasInitializedRef.current = true;
+            baseUpdatedAtRef.current = incomingUpdatedAt;
+            baseSnapshotRef.current = pickEditableSnapshot(settings);
+            setFormData(buildFormFromSettings(settings));
+            setIsDirty(false);
+            setRemoteUpdatedNotice(false);
+            return;
         }
-    }, [settings]);
+        if (incomingUpdatedAt !== baseUpdatedAtRef.current) {
+            if (!isDirty) {
+                baseUpdatedAtRef.current = incomingUpdatedAt;
+                baseSnapshotRef.current = pickEditableSnapshot(settings);
+                setFormData(buildFormFromSettings(settings));
+                setRemoteUpdatedNotice(false);
+            } else {
+                // No.103: 編集中に他画面/他端末で更新されても入力中の内容を勝手に巻き戻さない
+                const nextSnap = pickEditableSnapshot(settings);
+                const editableChanged = SETTINGS_EDIT_FIELDS.some(
+                    f => JSON.stringify((nextSnap as any)[f] ?? null) !== JSON.stringify((baseSnapshotRef.current as any)?.[f] ?? null)
+                );
+                if (editableChanged) {
+                    setRemoteUpdatedNotice(true);
+                }
+            }
+        }
+    }, [settings, isDirty]);
+
+    const handleReloadLatest = () => {
+        if (!settings) return;
+        if (isDirty && !window.confirm('入力中の内容を破棄して、最新の設定を読み込み直しますか？')) return;
+        baseUpdatedAtRef.current = (settings as any).updatedAt;
+        baseSnapshotRef.current = pickEditableSnapshot(settings);
+        setFormData(buildFormFromSettings(settings));
+        setIsDirty(false);
+        setRemoteUpdatedNotice(false);
+    };
 
     const handleSave = async () => {
+        if (isSaving) return;
         setIsSaving(true);
         try {
-            const normalizedFormData: AppSettings = {
-                ...formData,
+            // No.103: この画面で編集する項目だけを部分更新し、categories / manufacturers 等は絶対に消さない
+            const editablePayload: Partial<AppSettings> = {
+                companyName: formData.companyName,
+                postalCode: formData.postalCode,
+                address: formData.address,
+                phone: formData.phone,
+                fax: formData.fax,
+                email: formData.email,
+                invoiceNumber: formData.invoiceNumber,
+                adminPassword: formData.adminPassword,
+                securityQuestion: formData.securityQuestion,
+                securityAnswer: formData.securityAnswer,
                 banks: (formData.banks || []).map(b => ({
                     ...b,
                     accountNumber: toHalfWidthAccountNumber(b.accountNumber)
                 }))
             };
-            await storage.updateSettings(settings?.id || 'new', normalizedFormData);
+            try {
+                await storage.updateSettings(settings?.id || 'new', editablePayload, {
+                    expectedUpdatedAt: baseUpdatedAtRef.current,
+                    baseSnapshot: baseSnapshotRef.current,
+                    checkFields: SETTINGS_EDIT_FIELDS
+                });
+            } catch (err) {
+                if (err instanceof storage.SettingsConflictError) {
+                    const overwrite = window.confirm(
+                        '⚠️ あなたが編集している間に、別の端末または別画面で設定が更新されました。\n\n' +
+                        '・「OK」を押すと、あなたの入力内容で上書き保存します（分類・メーカー一覧は維持されます）\n' +
+                        '・「キャンセル」を押すと保存を中止し、入力中の内容は残したまま確認できます'
+                    );
+                    if (!overwrite) {
+                        setRemoteUpdatedNotice(true);
+                        return;
+                    }
+                    await storage.updateSettings(err.latestSettings.id || settings?.id || 'new', editablePayload);
+                } else {
+                    throw err;
+                }
+            }
+            setIsDirty(false);
+            setRemoteUpdatedNotice(false);
             alert('設定を保存しました。');
             onClose();
         } catch (err) {
+            console.error('Save Settings Error:', err);
             alert('保存に失敗しました。');
         } finally {
             setIsSaving(false);
@@ -63,19 +164,19 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
     const addBank = () => {
         const banks = [...(formData.banks || [])];
         banks.push({ bankName: '', branchName: '', accountType: '普通', accountNumber: '', accountHolder: '' });
-        setFormData({ ...formData, banks });
+        updateFormField({ banks });
     };
 
     const removeBank = (index: number) => {
         const banks = [...(formData.banks || [])];
         banks.splice(index, 1);
-        setFormData({ ...formData, banks });
+        updateFormField({ banks });
     };
 
     const updateBank = (index: number, data: Partial<BankInfo>) => {
         const banks = [...(formData.banks || [])];
         banks[index] = { ...banks[index], ...data };
-        setFormData({ ...formData, banks });
+        updateFormField({ banks });
     };
 
     return (
@@ -97,6 +198,20 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                 </div>
 
                 <div className="flex-grow overflow-y-auto p-8 space-y-8">
+                    {remoteUpdatedNotice && (
+                        <div className="p-4 bg-amber-50 border-2 border-amber-300 rounded-2xl flex flex-wrap items-center justify-between gap-3">
+                            <div className="text-xs font-bold text-amber-900">
+                                ⚠️ 編集中に別の画面または他端末で設定が更新されました（あなたの入力内容は保護されています）。
+                            </div>
+                            <button
+                                type="button"
+                                onClick={handleReloadLatest}
+                                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-600 text-white rounded-xl text-xs font-black hover:bg-amber-700"
+                            >
+                                <RefreshCw size={14} /> 最新を読み直す
+                            </button>
+                        </div>
+                    )}
                     {/* Basic Info */}
                     <section>
                         <h3 className="text-sm font-black text-slate-800 mb-4 flex items-center gap-2 border-l-4 border-indigo-600 pl-3">
@@ -108,7 +223,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                 <input
                                     type="text"
                                     value={formData.companyName}
-                                    onChange={e => setFormData({ ...formData, companyName: e.target.value })}
+                                    onChange={e => updateFormField({ companyName: e.target.value })}
                                     className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
                                 />
                             </div>
@@ -117,7 +232,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                 <input
                                     type="text"
                                     value={formData.invoiceNumber}
-                                    onChange={e => setFormData({ ...formData, invoiceNumber: e.target.value })}
+                                    onChange={e => updateFormField({ invoiceNumber: e.target.value })}
                                     placeholder="T1234567890123"
                                     className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
                                 />
@@ -127,7 +242,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                 <input
                                     type="text"
                                     value={formData.postalCode}
-                                    onChange={e => setFormData({ ...formData, postalCode: e.target.value })}
+                                    onChange={e => updateFormField({ postalCode: e.target.value })}
                                     className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
                                 />
                             </div>
@@ -136,7 +251,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                 <input
                                     type="text"
                                     value={formData.address}
-                                    onChange={e => setFormData({ ...formData, address: e.target.value })}
+                                    onChange={e => updateFormField({ address: e.target.value })}
                                     className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
                                 />
                             </div>
@@ -147,7 +262,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                     <input
                                         type="text"
                                         value={formData.phone}
-                                        onChange={e => setFormData({ ...formData, phone: e.target.value })}
+                                        onChange={e => updateFormField({ phone: e.target.value })}
                                         className="w-full pl-12 pr-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
                                     />
                                 </div>
@@ -159,7 +274,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                     <input
                                         type="text"
                                         value={formData.fax}
-                                        onChange={e => setFormData({ ...formData, fax: e.target.value })}
+                                        onChange={e => updateFormField({ fax: e.target.value })}
                                         className="w-full pl-12 pr-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
                                     />
                                 </div>
@@ -171,7 +286,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                     <input
                                         type="email"
                                         value={formData.email}
-                                        onChange={e => setFormData({ ...formData, email: e.target.value })}
+                                        onChange={e => updateFormField({ email: e.target.value })}
                                         className="w-full pl-12 pr-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
                                     />
                                 </div>
@@ -193,7 +308,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                         <input
                                             type="text"
                                             value={formData.adminPassword || ''}
-                                            onChange={e => setFormData({ ...formData, adminPassword: e.target.value })}
+                                            onChange={e => updateFormField({ adminPassword: e.target.value })}
                                             placeholder="0000"
                                             className="w-full pl-12 pr-4 py-3 bg-white border-2 border-slate-100 rounded-xl focus:border-rose-500 outline-none transition-all font-bold"
                                         />
@@ -204,7 +319,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                     <label className="text-[10px] font-black text-slate-400 uppercase ml-1">秘密の質問</label>
                                     <select
                                         value={formData.securityQuestion || ''}
-                                        onChange={e => setFormData({ ...formData, securityQuestion: e.target.value })}
+                                        onChange={e => updateFormField({ securityQuestion: e.target.value })}
                                         className="w-full px-4 py-3 bg-white border-2 border-slate-100 rounded-xl focus:border-rose-500 outline-none transition-all font-bold"
                                     >
                                         <option value="">（質問を選択してください）</option>
@@ -222,7 +337,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                         <input
                                             type="text"
                                             value={formData.securityAnswer || ''}
-                                            onChange={e => setFormData({ ...formData, securityAnswer: e.target.value })}
+                                            onChange={e => updateFormField({ securityAnswer: e.target.value })}
                                             placeholder="答えを入力..."
                                             className="w-full pl-12 pr-4 py-3 bg-white border-2 border-slate-100 rounded-xl focus:border-rose-500 outline-none transition-all font-bold"
                                         />

@@ -578,7 +578,6 @@ const App: React.FC = () => {
                         const newPassword = window.prompt('新しいパスワードを設定してください:');
                         if (newPassword && newPassword.trim()) {
                             await storage.updateSettings(settings.id || 'new', {
-                                ...settings,
                                 adminPassword: newPassword.trim()
                             });
                             alert('パスワードを更新しました。新しいパスワードでログインしてください。');
@@ -1118,13 +1117,12 @@ const App: React.FC = () => {
                     initialData={editingItem}
                     settings={settings}
                     items={items}
-                    onUpdateCategories={async (cats) => { if (settings) await storage.updateSettings((settings as any).id || 'new', { ...settings, categories: cats }); }}
+                    onUpdateCategories={async (cats) => { await storage.updateSettings((settings as any)?.id || 'new', { categories: cats }); }}
                     onUpdateManufacturers={async (mfgs) => {
-                        if (settings) {
-                            await storage.updateSettings((settings as any).id || 'new', { ...settings, manufacturers: mfgs });
-                        } else {
-                            await storage.updateSettings('new', { companyName: '', categories: [...MATERIAL_CATEGORIES], manufacturers: mfgs });
-                        }
+                        await storage.updateSettings((settings as any)?.id || 'new', {
+                            ...(settings ? {} : { companyName: '', categories: [...MATERIAL_CATEGORIES] }),
+                            manufacturers: mfgs
+                        });
                     }}
                     onOpenManufacturerManager={() => setIsManufacturerManagerOpen(true)}
                 />
@@ -1136,11 +1134,10 @@ const App: React.FC = () => {
                     items={items}
                     settings={settings}
                     onUpdateManufacturers={async (mfgs) => {
-                        if (settings) {
-                            await storage.updateSettings((settings as any).id || 'new', { ...settings, manufacturers: mfgs });
-                        } else {
-                            await storage.updateSettings('new', { companyName: '', categories: [...MATERIAL_CATEGORIES], manufacturers: mfgs });
-                        }
+                        await storage.updateSettings((settings as any)?.id || 'new', {
+                            ...(settings ? {} : { companyName: '', categories: [...MATERIAL_CATEGORIES] }),
+                            manufacturers: mfgs
+                        });
                     }}
                 />
             )}

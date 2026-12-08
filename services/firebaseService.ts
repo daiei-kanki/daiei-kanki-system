@@ -68,8 +68,14 @@ export const subscribeToSettings = (cb: (s: AppSettings | null) => void): Unsubs
         if (snapshot.empty) {
             cb(null);
         } else {
-            const doc = snapshot.docs[0];
-            cb({ id: doc.id, ...doc.data() } as any);
+            // 複数ドキュメントが存在しても最新の updatedAt を持つ1件を採用（No.103）
+            const sortedDocs = [...snapshot.docs].sort((a, b) => {
+                const ua = Number(a.data()?.updatedAt || 0);
+                const ub = Number(b.data()?.updatedAt || 0);
+                return ub - ua;
+            });
+            const primary = sortedDocs[0];
+            cb({ id: primary.id, ...primary.data() } as any);
         }
     });
 };
@@ -655,14 +661,70 @@ export const updatePurchaseOrder = async (id: string, po: Partial<PurchaseOrder>
 
 export const deletePurchaseOrder = (id: string) => deleteDoc(doc(db, COLLECTIONS.PURCHASE_ORDERS, id));
 
-export const updateSettings = async (id: string, s: Partial<AppSettings>) => {
-    const { id: _, ...rest } = s as any;
-    const data = removeUndefined(rest);
-    if (id === 'new') {
-        return addDoc(collection(db, COLLECTIONS.SETTINGS), { ...data, updatedAt: Date.now() });
+export class SettingsConflictError extends Error {
+    public readonly latestSettings: AppSettings;
+    constructor(latestSettings: AppSettings) {
+        super('SETTINGS_CONFLICT');
+        this.name = 'SettingsConflictError';
+        this.latestSettings = latestSettings;
     }
-    const docRef = doc(db, COLLECTIONS.SETTINGS, id);
-    await updateDoc(docRef, { ...data, updatedAt: Date.now() });
+}
+
+export const updateSettings = async (
+    id: string,
+    s: Partial<AppSettings>,
+    options?: { expectedUpdatedAt?: number; baseSnapshot?: Partial<AppSettings>; checkFields?: (keyof AppSettings)[] }
+) => {
+    const { id: _, updatedAt: _u, ...rest } = s as any;
+    const data = removeUndefined(rest);
+
+    // No.103: id が 'new' や未指定でも既存ドキュメントを探し、必ず1件のみを更新する（2件目を作らない）
+    let targetId = id && id !== 'new' ? id : '';
+    if (!targetId) {
+        const snap = await getDocs(collection(db, COLLECTIONS.SETTINGS));
+        if (!snap.empty) {
+            const sortedDocs = [...snap.docs].sort((a, b) => {
+                const ua = Number(a.data()?.updatedAt || 0);
+                const ub = Number(b.data()?.updatedAt || 0);
+                return ub - ua;
+            });
+            targetId = sortedDocs[0].id;
+        } else {
+            // 初回作成も固定ID 'default' にすることで同時初回保存による2件目作成を防止
+            targetId = 'default';
+        }
+    }
+
+    const docRef = doc(db, COLLECTIONS.SETTINGS, targetId);
+    const now = Date.now();
+
+    await runTransaction(db, async (tx) => {
+        const existingSnap = await tx.get(docRef);
+        if (!existingSnap.exists()) {
+            tx.set(docRef, { ...data, updatedAt: now }, { merge: true });
+            return;
+        }
+        const serverData = existingSnap.data() as AppSettings & { updatedAt?: number };
+        if (
+            options?.expectedUpdatedAt !== undefined &&
+            serverData.updatedAt !== undefined &&
+            serverData.updatedAt !== options.expectedUpdatedAt
+        ) {
+            // baseSnapshot と checkFields がある場合、対象フィールドが他者によって変更された時のみ競合扱いとする
+            const checkFields = options.checkFields;
+            const baseSnap = options.baseSnapshot;
+            const hasRelevantConflict = !checkFields || !baseSnap || checkFields.some(field => {
+                return JSON.stringify((serverData as any)[field] ?? null) !== JSON.stringify((baseSnap as any)[field] ?? null);
+            });
+            if (hasRelevantConflict) {
+                throw new SettingsConflictError({ id: existingSnap.id, ...serverData } as AppSettings);
+            }
+        }
+        // merge 相当の update により、送信していない categories / manufacturers 等は消えない
+        tx.update(docRef, { ...data, updatedAt: now });
+    });
+
+    return targetId;
 };
 
 export const updateMaterialQuantity = async (id: string, delta: number) => {
