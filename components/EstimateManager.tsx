@@ -21,6 +21,11 @@ const DEFAULT_COMPANY_INFO: AppSettings = {
   ]
 };
 
+const isEstimateExpired = (validUntil?: string): boolean => {
+  if (!validUntil || !/^\d{4}-\d{2}-\d{2}$/.test(validUntil)) return false;
+  return validUntil < getTodayJSTString();
+};
+
 const generateId = () => {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
   return Math.random().toString(36).substring(2, 11) + Date.now().toString(36);
@@ -58,12 +63,12 @@ const EstimateCoverPage = ({ estimate, isEditing, onUpdateMeta, pageTotals, sett
                 <span>{estimate.date}</span>
               )}
             </div>
-            <div className="flex items-center justify-end gap-1 text-blue-600 font-bold">
+            <div className={`flex items-center justify-end gap-1 font-bold ${!isEditing && isEstimateExpired(estimate.validUntil) ? 'text-rose-600' : 'text-blue-600'}`}>
               <span>有効期限:</span>
               {isEditing ? (
                 <input type="date" value={estimate.validUntil} onChange={e => onUpdateMeta({ validUntil: e.target.value })} className="border rounded px-1" />
               ) : (
-                <span>{estimate.validUntil}</span>
+                <span>{estimate.validUntil}{isEstimateExpired(estimate.validUntil) && <span className="ml-1 text-[9px] bg-rose-100 text-rose-700 px-1 py-0.5 rounded no-print">期限切れ</span>}</span>
               )}
             </div>
           </div>
@@ -793,12 +798,31 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
 
   const handleAdoptAndConvert = async () => {
     if (!selectedEstimate || !onConvertToSlip) return;
-    if (window.confirm('この見積を「採用」として確定し、伝票作成カートへ連携しますか？マスター未登録の資材は自動登録されます。')) {
+    if (isEstimateExpired(selectedEstimate.validUntil)) {
+      const okExpired = window.confirm(
+        `⚠️ 有効期限切れの見積です（有効期限: ${selectedEstimate.validUntil}）\n\n` +
+        `価格改定等で現在の単価と変わっている可能性があります。\n` +
+        `有効期限を過ぎたこのままの単価で「採用」して伝票作成カートへ連携してよろしいですか？`
+      );
+      if (!okExpired) return;
+    }
+    if (window.confirm('この見積を「採用」として確定し、伝票作成カートへ連携しますか？')) {
       await storage.updateEstimate(selectedEstimate.id, { status: 'accepted' });
       const validItems = selectedEstimate.items.filter(i => i.name.trim() !== '');
       onConvertToSlip(validItems, selectedEstimate.customerName, selectedEstimate.constructionName);
       onClose();
     }
+  };
+
+  const handlePrintEstimate = () => {
+    if (!selectedEstimate) return;
+    if (isEstimateExpired(selectedEstimate.validUntil)) {
+      const okPrint = window.confirm(
+        `⚠️ 有効期限切れの見積です（有効期限: ${selectedEstimate.validUntil}）\nこのまま印刷してよろしいですか？`
+      );
+      if (!okPrint) return;
+    }
+    window.print();
   };
 
   return (
@@ -858,10 +882,23 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                     setIsEditing(false);
                   }
                 }} className={`p-2.5 sm:p-4 rounded-xl sm:rounded-2xl border transition-all cursor-pointer group ${selectedEstimate?.id === e.id ? 'bg-amber-50 border-amber-300 shadow-md' : 'bg-white hover:border-amber-200 hover:shadow-sm'}`}>
-                  <div className="flex justify-between items-start mb-1.5 sm:mb-2"><span className="text-[8px] sm:text-[9px] font-black text-slate-400 font-mono">#{e.slipNumber}</span><span className={`text-[8px] sm:text-[9px] font-black px-1.5 sm:px-2 py-0.5 rounded-full uppercase ${e.status === 'accepted' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>{e.status === 'accepted' ? '採用' : '見積中'}</span></div>
+                  <div className="flex justify-between items-start mb-1.5 sm:mb-2">
+                    <span className="text-[8px] sm:text-[9px] font-black text-slate-400 font-mono">#{e.slipNumber}</span>
+                    <div className="flex items-center gap-1">
+                      {isEstimateExpired(e.validUntil) && (
+                        <span className="text-[8px] sm:text-[9px] font-black px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700">期限切れ</span>
+                      )}
+                      <span className={`text-[8px] sm:text-[9px] font-black px-1.5 sm:px-2 py-0.5 rounded-full uppercase ${e.status === 'accepted' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>{e.status === 'accepted' ? '採用' : '見積中'}</span>
+                    </div>
+                  </div>
                   <h4 className="font-black text-slate-900 text-xs sm:text-sm truncate">{e.customerName}</h4>
                   <p className="text-[9px] sm:text-[10px] text-slate-500 font-bold truncate">現場: {e.constructionName || '未指定'}</p>
-                  <div className="mt-2 sm:mt-3 flex justify-between items-end gap-2"><span className="text-[8px] sm:text-[9px] text-slate-400 font-bold shrink-0">{e.date}</span><span className="text-xs sm:text-sm font-black text-amber-600 font-mono truncate">¥{(e.grandTotal || 0).toLocaleString()}</span></div>
+                  <div className="mt-2 sm:mt-3 flex justify-between items-end gap-2">
+                    <span className={`text-[8px] sm:text-[9px] font-bold shrink-0 ${isEstimateExpired(e.validUntil) ? 'text-rose-600' : 'text-slate-400'}`}>
+                      {e.date}{e.validUntil ? ` (期限: ${e.validUntil})` : ''}
+                    </span>
+                    <span className="text-xs sm:text-sm font-black text-amber-600 font-mono truncate">¥{(e.grandTotal || 0).toLocaleString()}</span>
+                  </div>
                 </div>
               ))}
               {filteredEstimates.length === 0 && <div className="text-center py-20 text-slate-300 text-xs font-bold uppercase tracking-widest">見積データがありません</div>}
@@ -925,9 +962,14 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                         <span className="text-xs font-mono font-bold text-slate-600 w-10 text-center">{Math.round(previewScale * 100)}%</span>
                         <button onClick={() => setPreviewScale(s => Math.min(3.0, s + 0.1))} className="p-1 hover:bg-slate-200 rounded"><Plus size={14} /></button>
                       </div>
-                      <button onClick={() => window.print()} className="bg-slate-100 text-slate-900 border border-slate-200 px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 hover:bg-slate-200 shadow-sm"><Printer size={16} /> 印刷</button>
+                      <button onClick={handlePrintEstimate} className="bg-slate-100 text-slate-900 border border-slate-200 px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 hover:bg-slate-200 shadow-sm"><Printer size={16} /> 印刷</button>
                       <button onClick={async () => window.confirm('見積データを削除しますか？') && storage.deleteEstimate(selectedEstimate.id)} className="p-2 text-rose-500 hover:bg-rose-50 rounded-xl"><Trash2 size={18} /></button>
                     </div>
+                    {isEstimateExpired(selectedEstimate.validUntil) && (
+                      <div className="w-full px-3 py-2 bg-rose-50 border border-rose-200 rounded-xl text-xs font-black text-rose-700 flex items-center justify-between gap-2">
+                        <span>⚠️ 有効期限切れの見積です（期限: {selectedEstimate.validUntil}）— 採用・印刷前に単価をご確認ください</span>
+                      </div>
+                    )}
                   </div>
                   {/* Cover page */}
                   <div id="print-target" className="estimate-print-page bg-white shadow-2xl print:shadow-none print:m-0 box-border origin-top"
