@@ -15,6 +15,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
     const [orders, setOrders] = useState<PurchaseOrder[]>([]);
     const [selectedOrder, setSelectedOrder] = useState<PurchaseOrder | null>(null);
     const [isEditing, setIsEditing] = useState(false);
+    const [isSaving, setIsSaving] = useState(false);
     const [searchQuery, setSearchQuery] = useState('');
     const [previewScale, setPreviewScale] = useState(0.9);
     const [reslips, setReslips] = useState<any[]>([]);
@@ -75,23 +76,41 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
         );
     }, [orders, searchQuery]);
 
-    const handleNewOrder = async () => {
-        const newOrder: Omit<PurchaseOrder, 'id'> = {
-            supplierName: '新規仕入先',
+    const isNewDraft = Boolean(selectedOrder && !selectedOrder.id);
+
+    const hasDraftContent = (order: PurchaseOrder | null) => {
+        if (!order) return false;
+        const hasSupplier = Boolean((order.supplierName || '').trim() && order.supplierName !== '新規仕入先');
+        const hasItems = order.items.some(i => Boolean(i.name?.trim() || i.model?.trim() || i.dimensions?.trim() || i.quantity || i.costPrice));
+        const hasNote = Boolean((order.note || '').trim());
+        return hasSupplier || hasItems || hasNote;
+    };
+
+    const handleNewOrder = () => {
+        // すでに未保存の新規下書きを開いている場合：未入力なら二重押しを無視、入力ありなら確認
+        if (isNewDraft) {
+            if (!hasDraftContent(selectedOrder)) return;
+            if (!window.confirm('作成中の未保存の発注書を破棄して、新しく作り直しますか？')) return;
+        } else if (isEditing) {
+            if (!window.confirm('編集中の内容は保存されていません。破棄して新規発注書を作成しますか？')) return;
+        }
+        const today = getTodayJSTString();
+        const newDraft: PurchaseOrder = {
+            id: '',
+            supplierName: '',
             status: 'draft',
-            orderDate: getTodayJSTString(),
+            orderDate: today,
             items: [],
             totalAmount: 0,
             taxAmount: 0,
             grandTotal: 0,
             createdAt: Date.now(),
-            date: getTodayJSTString(),
+            date: today,
             customerName: '自社在庫',
             deliveryTime: 'none',
             deliveryDestination: 'none'
         };
-        const id = await storage.addPurchaseOrder(newOrder);
-        setSelectedOrder({ ...newOrder, id });
+        setSelectedOrder(newDraft);
         setIsEditing(true);
     };
 
@@ -180,9 +199,46 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
     };
 
     const handleSave = async () => {
-        if (!selectedOrder) return;
-        await storage.updatePurchaseOrder(selectedOrder.id, selectedOrder);
-        setIsEditing(false);
+        if (!selectedOrder || isSaving) return;
+        const trimmedSupplier = (selectedOrder.supplierName || '').trim();
+        if (!trimmedSupplier) {
+            alert('仕入先名を入力してください。');
+            return;
+        }
+        const validItemCount = selectedOrder.items.filter(
+            i => Boolean(i.name?.trim() || i.model?.trim() || i.dimensions?.trim() || (Number.isFinite(i.quantity) && i.quantity > 0))
+        ).length;
+        if (validItemCount === 0) {
+            if (!window.confirm('明細が1件も入力されていません。このまま発注書を保存しますか？')) {
+                return;
+            }
+        }
+
+        setIsSaving(true);
+        try {
+            if (!selectedOrder.id) {
+                const { id: _unused, ...payload } = {
+                    ...selectedOrder,
+                    supplierName: trimmedSupplier,
+                    createdAt: Date.now()
+                };
+                const newId = await storage.addPurchaseOrder(payload);
+                setSelectedOrder({ ...payload, id: newId });
+            } else {
+                const updated: PurchaseOrder = {
+                    ...selectedOrder,
+                    supplierName: trimmedSupplier
+                };
+                await storage.updatePurchaseOrder(selectedOrder.id, updated);
+                setSelectedOrder(updated);
+            }
+            setIsEditing(false);
+        } catch (err) {
+            console.error('Save PO Error:', err);
+            alert('発注書の保存中にエラーが発生しました。');
+        } finally {
+            setIsSaving(false);
+        }
     };
 
     const handleReceive = async () => {
@@ -289,19 +345,36 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                     <div className="flex gap-2">
                                         {isEditing ? (
                                             <>
-                                                <button onClick={handleSave} className="bg-emerald-600 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg"><Save size={18} /> 保存</button>
-                                                <button onClick={() => setIsEditing(false)} className="bg-slate-100 px-6 py-2 rounded-xl text-xs font-black">キャンセル</button>
+                                                <button onClick={handleSave} disabled={isSaving} className="bg-emerald-600 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg disabled:opacity-50"><Save size={18} /> {isSaving ? '保存中...' : '保存'}</button>
+                                                <button
+                                                    onClick={() => {
+                                                        if (isNewDraft) {
+                                                            if (hasDraftContent(selectedOrder) && !window.confirm('未保存の新規発注書を破棄しますか？')) return;
+                                                            setSelectedOrder(null);
+                                                        }
+                                                        setIsEditing(false);
+                                                    }}
+                                                    disabled={isSaving}
+                                                    className="bg-slate-100 px-6 py-2 rounded-xl text-xs font-black disabled:opacity-50"
+                                                >
+                                                    キャンセル
+                                                </button>
+                                                {isNewDraft && (
+                                                    <span className="self-center text-[10px] font-black text-amber-700 bg-amber-100 px-2.5 py-1 rounded-full">未保存（保存を押すまで一覧に残りません）</span>
+                                                )}
                                             </>
                                         ) : (
                                             <button onClick={() => setIsEditing(true)} className="bg-slate-900 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg"><Edit3 size={18} /> 編集</button>
                                         )}
-                                        {selectedOrder.status !== 'received' && !isEditing && (
+                                        {selectedOrder.id && selectedOrder.status !== 'received' && !isEditing && (
                                             <button onClick={handleReceive} className="bg-blue-600 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg hover:bg-blue-700"><CheckCircle2 size={18} /> 入荷完了処理</button>
                                         )}
                                     </div>
                                     <div className="flex gap-2 text-slate-400">
                                         <button onClick={() => { setPreviewScale(1); setTimeout(() => window.print(), 100); }} className="p-2 hover:bg-slate-100 rounded-xl"><Printer size={24} /></button>
-                                        <button onClick={() => { if (window.confirm('この発注書を削除しますか？')) storage.deletePurchaseOrder(selectedOrder.id); setSelectedOrder(null); }} className="p-2 hover:bg-rose-50 text-rose-500 rounded-xl"><Trash2 size={24} /></button>
+                                        {selectedOrder.id && (
+                                            <button onClick={() => { if (window.confirm('この発注書を削除しますか？')) storage.deletePurchaseOrder(selectedOrder.id); setSelectedOrder(null); }} className="p-2 hover:bg-rose-50 text-rose-500 rounded-xl"><Trash2 size={24} /></button>
+                                        )}
                                     </div>
                                 </div>
 
@@ -314,7 +387,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                     <div className="flex justify-between items-end border-b-2 border-slate-900 pb-2 mb-4">
                                         <h1 className="text-3xl font-serif font-black tracking-[0.5em]">御発注書</h1>
                                         <div className="text-right font-mono text-xs">
-                                            <p className="font-bold">No. {selectedOrder.id.slice(-8).toUpperCase()}</p>
+                                            <p className="font-bold">No. {selectedOrder.id ? selectedOrder.id.slice(-8).toUpperCase() : '未保存'}</p>
                                             <p>{selectedOrder.orderDate}</p>
                                         </div>
                                     </div>
@@ -323,7 +396,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                         <div className="w-[60%] border-b-2 border-slate-900 pb-2">
                                             <div className="text-[10px] font-black text-slate-400 mb-1">仕入先御中</div>
                                             {isEditing ? (
-                                                <input value={selectedOrder.supplierName} onChange={e => handleUpdateMeta({ supplierName: e.target.value })} className="w-full text-xl font-black border-none bg-slate-50 rounded px-2" />
+                                                <input value={selectedOrder.supplierName} onChange={e => handleUpdateMeta({ supplierName: e.target.value })} placeholder="仕入先名を入力..." className="w-full text-xl font-black border-none bg-slate-50 rounded px-2" />
                                             ) : (
                                                 <h2 className="text-2xl font-black underline underline-offset-4">{selectedOrder.supplierName} 御中</h2>
                                             )}
@@ -467,7 +540,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                         </div>
                                         <div className="w-48 text-right text-[8px] font-bold text-slate-400 font-mono">
                                             Generated by Piping Materials Manager Pro<br />
-                                            Original ID: {selectedOrder.id}
+                                            Original ID: {selectedOrder.id || '（保存時に採番）'}
                                         </div>
                                     </div>
                                 </div>
