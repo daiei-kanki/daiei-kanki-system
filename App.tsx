@@ -848,18 +848,28 @@ const App: React.FC = () => {
                         helpMessage={isMasterViewOpen ? "アイテム追加や価格改定があったら僕に相談しな！" : (isEstimateManagerOpen ? "なんのせ見積手伝うかい？" : (slipManagerOpen && slipManagerInitialTab === 'create' ? "伝票を起こすの手伝うかい？" : undefined))}
                         welcomeMessage={isMasterViewOpen ? "あ、高橋です。なんのせ僕に教えてくれたらやっとくよ？" : (isEstimateManagerOpen ? "あ、高橋です。なんのせFAXやメモの写真からでも見積を作れるから、僕に送ってみてな。もちろん相談しながら手入力で作るのも手伝うよ。" : (slipManagerOpen && slipManagerInitialTab === 'create' ? "なんのせお客さんのメモやFAXの写真からでも伝票起こしてあげるから任せな！" : undefined))}
                         onAddToCart={aiItems => {
-                            const slipItems: SlipItem[] = aiItems.map(ni => {
+                            const slipItems: SlipItem[] = aiItems.map((ni, idx) => {
                                 const master = items.find(i => i.id === ni.id);
                                 const price = master ? getAppliedPrice(master, activeCustomer, activeSite, pricingRules) : (ni.appliedPrice || 0);
+                                const rowUid = (typeof crypto !== 'undefined' && crypto.randomUUID)
+                                    ? crypto.randomUUID()
+                                    : `${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
+                                const baseId = master?.id || `ai-${idx}`;
                                 return {
                                     ...ni,
-                                    id: master?.id || `ai-${Date.now()}`,
+                                    ...(master?.id ? { originalMaterialId: master.id } : {}),
+                                    id: `${baseId}__${rowUid}`,
                                     name: master?.name || ni.name,
                                     model: master?.model || ni.model || "",
                                     dimensions: master?.dimensions || ni.dimensions || "",
                                     unit: master?.unit || ni.unit || "個",
                                     category: master?.category || '消耗品・雑材',
+                                    costPrice: master?.costPrice ?? ni.costPrice ?? 0,
+                                    sellingPrice: master?.sellingPrice ?? ni.sellingPrice ?? price,
+                                    listPrice: master?.listPrice ?? ni.listPrice ?? 0,
                                     appliedPrice: price,
+                                    deliveredQuantity: 0,
+                                    _isNewRow: true,
                                     updatedAt: Date.now()
                                 } as SlipItem;
                             });
@@ -881,16 +891,25 @@ const App: React.FC = () => {
                             const newEst: Omit<Estimate, 'id'> = {
                                 createdAt: Date.now(), date: getTodayJSTString(today), validUntil: addDaysJSTString(30, today),
                                 customerName: activeCustomer || '（要確認）', constructionName: activeSite || '', 
-                                items: aiItems.map(i => {
+                                items: aiItems.map((i, idx) => {
                                     const master = items.find(mi => mi.id === i.id);
                                     const price = master ? getAppliedPrice(master as any, activeCustomer, activeSite, pricingRules) : (i.appliedPrice || 0);
+                                    const rowUid = (typeof crypto !== 'undefined' && crypto.randomUUID)
+                                        ? crypto.randomUUID()
+                                        : `${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
+                                    const baseId = master?.id || `ai-est-${idx}`;
                                     return {
                                         ...i,
+                                        ...(master?.id ? { originalMaterialId: master.id } : {}),
+                                        id: `${baseId}__${rowUid}`,
                                         name: master?.name || i.name,
                                         model: master?.model || i.model || "",
                                         dimensions: master?.dimensions || i.dimensions || "",
                                         unit: master?.unit || i.unit || "個",
                                         category: master?.category || "消耗品・雑材",
+                                        costPrice: master?.costPrice ?? i.costPrice ?? 0,
+                                        sellingPrice: master?.sellingPrice ?? i.sellingPrice ?? price,
+                                        listPrice: master?.listPrice ?? i.listPrice ?? 0,
                                         appliedPrice: price,
                                         deliveredQuantity: 0,
                                         updatedAt: Date.now()
@@ -1135,7 +1154,9 @@ const App: React.FC = () => {
                     onConvertToSlip={(estItems, cust, site) => {
                         const converted = estItems.map((it, idx) => {
                             const baseId = (it as any).originalMaterialId || (it.id ? String(it.id).split('__')[0] : `est-${idx}`);
-                            const rowUid = `${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+                            const rowUid = (typeof crypto !== 'undefined' && crypto.randomUUID)
+                                ? crypto.randomUUID()
+                                : `${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
                             return {
                                 ...it,
                                 originalMaterialId: baseId,

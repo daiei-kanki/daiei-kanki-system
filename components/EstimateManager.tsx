@@ -485,10 +485,14 @@ const EstimateEditPanel = React.memo(({
 
   const handleSelect = useCallback((idx: number, item: MaterialItem) => {
     onUpdateItem(idx, {
-      id: item.id, name: item.name, manufacturer: item.manufacturer,
+      id: `${item.id}__${generateId()}`,
+      originalMaterialId: item.id,
+      name: item.name, manufacturer: item.manufacturer,
       model: item.model, dimensions: item.dimensions, unit: item.unit || '個',
-      listPrice: item.listPrice || 0, appliedPrice: item.sellingPrice || 0, category: item.category
-    });
+      listPrice: item.listPrice || 0, costPrice: item.costPrice || 0,
+      sellingPrice: item.sellingPrice || 0, appliedPrice: item.sellingPrice || 0,
+      category: item.category
+    } as any);
     setSuggestionIdx(null);
     setSuggestionType(null);
     setQuery('');
