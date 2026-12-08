@@ -1154,6 +1154,7 @@ const App: React.FC = () => {
                     masterItems={items}
                     settings={settings}
                     customers={customers}
+                    currentCartCount={cart.length}
                     onClose={() => setIsEstimateManagerOpen(false)}
                     onConvertToSlip={(estItems, cust, site) => {
                         const converted = estItems.map((it, idx) => {

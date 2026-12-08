@@ -44,6 +44,7 @@ interface EstimateManagerProps {
   masterItems: MaterialItem[];
   settings: AppSettings | null;
   customers: Customer[];
+  currentCartCount?: number;
 }
 
 // Cover Page Component (Page 1)
@@ -652,7 +653,7 @@ const EstimateDetailPage = React.memo(({ estimate, pageNumber, settings }: {
 });
 
 
-export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onConvertToSlip, masterItems, settings, customers }) => {
+export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onConvertToSlip, masterItems, settings, customers, currentCartCount = 0 }) => {
   const [estimates, setEstimates] = useState<Estimate[]>([]);
   const [selectedEstimate, setSelectedEstimate] = useState<Estimate | null>(null);
   const [isEditing, setIsEditing] = useState(false);
@@ -855,7 +856,14 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
       );
       if (!okExpired) return;
     }
-    if (window.confirm('この見積を「伝票変換済」として確定し、伝票作成カートへ連携しますか？')) {
+    const cartReplaceWarning = currentCartCount > 0
+      ? `\n\n⚠️ 現在、伝票作成カートに ${currentCartCount} 件の明細が入っています。\n変換すると現在のカート内容は上書き（置換）されて消えます。`
+      : '';
+    if (window.confirm(
+      `この見積を「伝票変換済」として確定し、伝票作成カートへ連携しますか？\n` +
+      `※マスター未登録の資材は自動登録されません（必要に応じて伝票画面で1件ずつ登録できます）。` +
+      cartReplaceWarning
+    )) {
       await storage.updateEstimate(selectedEstimate.id, { status: 'converted' });
       setSelectedEstimate(prev => prev ? { ...prev, status: 'converted' } : null);
       const validItems = selectedEstimate.items.filter(i => i.name.trim() !== '');
