@@ -599,7 +599,20 @@ const App: React.FC = () => {
 
     const todaySlipsCount = useMemo(() => {
         const todayStr = getTodayJSTString();
-        return slips.filter(s => s.type !== 'cover' && s.date === todayStr).length;
+        const todaySlips = slips.filter(s => s.date === todayStr);
+        const outboundSlipNumbers = new Set(
+            todaySlips
+                .filter(s => s.type === 'outbound' && s.slipNumber)
+                .map(s => s.slipNumber as string)
+        );
+        return todaySlips.filter(s => {
+            if (s.type === 'outbound' || s.type === 'return') return true;
+            // 出庫確定時に自動生成される仮納品書（元出庫と同じslipNumber）や欠品伝票・請求系は二重計上しない（No.107）
+            if (s.type === 'provisional') {
+                return !(s.slipNumber && outboundSlipNumbers.has(s.slipNumber));
+            }
+            return false;
+        }).length;
     }, [slips]);
 
     const dashboardActions = [
