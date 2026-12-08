@@ -30,9 +30,21 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
     const [isSaving, setIsSaving] = useState(false);
     const [isDirty, setIsDirty] = useState(false);
     const [remoteUpdatedNotice, setRemoteUpdatedNotice] = useState(false);
+    const [validationErrors, setValidationErrors] = useState<string[]>([]);
+    const scrollBodyRef = useRef<HTMLDivElement>(null);
     const hasInitializedRef = useRef(false);
     const baseUpdatedAtRef = useRef<number | undefined>(undefined);
     const baseSnapshotRef = useRef<Partial<AppSettings> | undefined>(undefined);
+
+    const normalizeInvoiceNumber = (val?: string): string => {
+        if (!val) return '';
+        return val
+            .replace(/[Ｔｔ]/g, 'T')
+            .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+            .replace(/[\s　]+/g, '')
+            .toUpperCase()
+            .trim();
+    };
 
     const pickEditableSnapshot = (s: AppSettings): Partial<AppSettings> => ({
         companyName: s.companyName,
@@ -62,7 +74,15 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
 
     const updateFormField = (patch: Partial<AppSettings>) => {
         setIsDirty(true);
+        setValidationErrors([]);
         setFormData(prev => ({ ...prev, ...patch }));
+    };
+
+    const handleCloseModal = () => {
+        if (isDirty && !window.confirm('保存していない変更があります。破棄して環境設定を閉じますか？')) {
+            return;
+        }
+        onClose();
     };
 
     useEffect(() => {
@@ -108,24 +128,76 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
 
     const handleSave = async () => {
         if (isSaving) return;
+
+        // No.102: 前後空白除去・形式正規化・必須/形式バリデーション
+        const trimmedCompanyName = (formData.companyName || '').trim();
+        const trimmedPostalCode = (formData.postalCode || '').trim();
+        const trimmedAddress = (formData.address || '').trim();
+        const trimmedPhone = (formData.phone || '').trim();
+        const trimmedFax = (formData.fax || '').trim();
+        const trimmedEmail = (formData.email || '').trim();
+        const normalizedInvoice = normalizeInvoiceNumber(formData.invoiceNumber);
+        const trimmedPassword = (formData.adminPassword || '').trim();
+        const trimmedQuestion = (formData.securityQuestion || '').trim();
+        const trimmedAnswer = (formData.securityAnswer || '').trim();
+        const normalizedBanks = (formData.banks || []).map(b => ({
+            ...b,
+            bankName: (b.bankName || '').trim(),
+            branchName: (b.branchName || '').trim(),
+            accountNumber: toHalfWidthAccountNumber(b.accountNumber),
+            accountHolder: (b.accountHolder || '').trim()
+        }));
+
+        const errors: string[] = [];
+        if (!trimmedCompanyName) {
+            errors.push('会社名は必須です。');
+        }
+        if (normalizedInvoice && !/^T\d{13}$/.test(normalizedInvoice)) {
+            errors.push('適格請求書発行事業者登録番号は「T」＋半角数字13桁で入力してください（例: T8460101000829）。');
+        }
+        if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+            errors.push('代表メールアドレスの形式が正しくありません。');
+        }
+        if ((trimmedQuestion && !trimmedAnswer) || (!trimmedQuestion && trimmedAnswer)) {
+            errors.push('秘密の質問と質問の答えはセットで入力してください。');
+        }
+        normalizedBanks.forEach((b, idx) => {
+            const n = idx + 1;
+            if (!b.bankName) errors.push(`振込先口座 #${n} の銀行名を入力してください。`);
+            if (!b.branchName) errors.push(`振込先口座 #${n} の支店名を入力してください。`);
+            if (!b.accountNumber || !/^[0-9-]+$/.test(b.accountNumber)) {
+                errors.push(`振込先口座 #${n} の口座番号を半角数字で入力してください。`);
+            }
+            if (!b.accountHolder) errors.push(`振込先口座 #${n} の口座名義を入力してください。`);
+        });
+
+        if (errors.length > 0) {
+            setValidationErrors(errors);
+            scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+            return;
+        }
+        if (normalizedBanks.length === 0) {
+            if (!window.confirm('振込先口座が1件も登録されていません。請求書に振込先が印字されませんが、このまま保存しますか？')) {
+                return;
+            }
+        }
+        setValidationErrors([]);
+
         setIsSaving(true);
         try {
             // No.103: この画面で編集する項目だけを部分更新し、categories / manufacturers 等は絶対に消さない
             const editablePayload: Partial<AppSettings> = {
-                companyName: formData.companyName,
-                postalCode: formData.postalCode,
-                address: formData.address,
-                phone: formData.phone,
-                fax: formData.fax,
-                email: formData.email,
-                invoiceNumber: formData.invoiceNumber,
-                adminPassword: formData.adminPassword,
-                securityQuestion: formData.securityQuestion,
-                securityAnswer: formData.securityAnswer,
-                banks: (formData.banks || []).map(b => ({
-                    ...b,
-                    accountNumber: toHalfWidthAccountNumber(b.accountNumber)
-                }))
+                companyName: trimmedCompanyName,
+                postalCode: trimmedPostalCode,
+                address: trimmedAddress,
+                phone: trimmedPhone,
+                fax: trimmedFax,
+                email: trimmedEmail,
+                invoiceNumber: normalizedInvoice,
+                adminPassword: trimmedPassword,
+                securityQuestion: trimmedQuestion,
+                securityAnswer: trimmedAnswer,
+                banks: normalizedBanks
             };
             try {
                 await storage.updateSettings(settings?.id || 'new', editablePayload, {
@@ -192,12 +264,22 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                             <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Company & Bank Settings</p>
                         </div>
                     </div>
-                    <button onClick={onClose} className="p-2 hover:bg-slate-200 rounded-full transition-colors text-slate-400">
+                    <button onClick={handleCloseModal} className="p-2 hover:bg-slate-200 rounded-full transition-colors text-slate-400">
                         <X size={24} />
                     </button>
                 </div>
 
-                <div className="flex-grow overflow-y-auto p-8 space-y-8">
+                <div ref={scrollBodyRef} className="flex-grow overflow-y-auto p-8 space-y-8">
+                    {validationErrors.length > 0 && (
+                        <div className="p-4 bg-rose-50 border-2 border-rose-300 rounded-2xl space-y-1">
+                            <div className="text-xs font-black text-rose-800">入力内容を確認してください（{validationErrors.length}件）</div>
+                            <ul className="list-disc pl-5 text-xs font-bold text-rose-700 space-y-0.5">
+                                {validationErrors.map((err, i) => (
+                                    <li key={i}>{err}</li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
                     {remoteUpdatedNotice && (
                         <div className="p-4 bg-amber-50 border-2 border-amber-300 rounded-2xl flex flex-wrap items-center justify-between gap-3">
                             <div className="text-xs font-bold text-amber-900">
@@ -219,7 +301,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                         </h3>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                             <div className="space-y-1">
-                                <label className="text-[10px] font-black text-slate-400 uppercase ml-1">会社名</label>
+                                <label className="text-[10px] font-black text-slate-400 uppercase ml-1">会社名 <span className="text-rose-500">*</span></label>
                                 <input
                                     type="text"
                                     value={formData.companyName}
@@ -233,8 +315,9 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                     type="text"
                                     value={formData.invoiceNumber}
                                     onChange={e => updateFormField({ invoiceNumber: e.target.value })}
+                                    onBlur={e => updateFormField({ invoiceNumber: normalizeInvoiceNumber(e.target.value) })}
                                     placeholder="T1234567890123"
-                                    className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold"
+                                    className="w-full px-4 py-3 bg-slate-50 border-2 border-slate-100 rounded-xl focus:border-indigo-500 outline-none transition-all font-bold font-mono"
                                 />
                             </div>
                             <div className="space-y-1">
@@ -377,7 +460,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                     </button>
                                     <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
                                         <div className="md:col-span-2 space-y-1">
-                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">銀行名</label>
+                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">銀行名 <span className="text-rose-500">*</span></label>
                                             <input
                                                 type="text"
                                                 value={bank.bankName}
@@ -387,7 +470,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                             />
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">支店名</label>
+                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">支店名 <span className="text-rose-500">*</span></label>
                                             <input
                                                 type="text"
                                                 value={bank.branchName}
@@ -408,7 +491,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                             </select>
                                         </div>
                                         <div className="space-y-1">
-                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">口座番号</label>
+                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">口座番号 <span className="text-rose-500">*</span></label>
                                             <input
                                                 type="text"
                                                 inputMode="numeric"
@@ -420,7 +503,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
                                             />
                                         </div>
                                         <div className="md:col-span-5 space-y-1">
-                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">口座名義</label>
+                                            <label className="text-[9px] font-black text-slate-400 uppercase ml-1">口座名義 <span className="text-rose-500">*</span></label>
                                             <input
                                                 type="text"
                                                 value={bank.accountHolder}
@@ -445,7 +528,7 @@ export const SettingsManager: React.FC<SettingsManagerProps> = ({ settings, onCl
 
                 <div className="px-8 py-6 border-t bg-slate-50 flex justify-end gap-4">
                     <button
-                        onClick={onClose}
+                        onClick={handleCloseModal}
                         className="px-6 py-3 text-slate-500 font-bold hover:bg-slate-200 rounded-xl transition-all"
                     >
                         キャンセル
