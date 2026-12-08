@@ -186,7 +186,7 @@ VALUES (datetime('now','+9 hours'), 'gemini', 'やった事', '進捗', 'つま�
 - 日付は日本時間で入れてください（`datetime('now','+9 hours')`）。
 - `by_who` は `gemini` と書いてください（誰が書いたか分かるようにするためです）。
 - **問題点一覧を書き換えないでください**（盤面は読み取り専用です）。状態の更新は記録側への書き足しで伝わります。
-- **デプロイ・Gitプッシュ先**: **`daiei-kanki`** アカウント（`https://github.com/daiei-kanki/daiei-kanki-system.git`）と **`megatanakan`** アカウント（`https://github.com/megatanakan-blip/daiei-kanki-system.git`）の**両方**へ毎回プッシュして同期してください（2026-11-04 田中さんとの取り決めにより両方へプッシュする運用へ変更済み。各リポジトリの GitHub Actions 変数により、それぞれの Firebase プロジェクトへ配信されます）。
+- **デプロイ・Gitプッシュ先（2026-12-08/09 社長決定・質問箱 id=210/211/212 で改定）**: 普段のプッシュ先は**会社アカウントのリポジトリ（`daiei-kanki`：`https://github.com/daiei-kanki/daiei-kanki-system.git`）だけ**にしてください。今毎日使っている田中さんアカウント（`origin`：`https://github.com/megatanakan-blip/daiei-kanki-system.git`）へプッシュするのは**緊急の時（および明示指示がある No.116 のみ）**に限ります。手元の `origin` は毎日使っている方なので、プッシュ前に必ず宛先（`daiei-kanki` か `origin` か）を確かめてください。また、`No.120 → No.116 → No.117（土台作り直し）` が完了するまで他の番号の修正は止めてください。
 
 ---
 
