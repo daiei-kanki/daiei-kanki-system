@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { ShoppingCart, Plus, X, Search, FileText, Printer, Trash2, Edit3, Save, CheckCircle2, Package, AlertTriangle } from 'lucide-react';
-import { PurchaseOrder, MaterialItem, AppSettings, PurchaseOrderItem } from '../types';
+import { ShoppingCart, Plus, X, Search, FileText, Printer, Trash2, Edit3, Save, CheckCircle2, Package, AlertTriangle, Send, RotateCcw } from 'lucide-react';
+import { PurchaseOrder, MaterialItem, AppSettings, PurchaseOrderItem, POStatus } from '../types';
 import * as storage from '../services/firebaseService';
 import { normalizeForSearch, filterAndSortItems, getTodayJSTString } from '../services/searchUtils';
 
@@ -17,6 +17,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
     const [isEditing, setIsEditing] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [searchQuery, setSearchQuery] = useState('');
+    const [statusFilter, setStatusFilter] = useState<'all' | 'draft' | 'ordered' | 'received'>('all');
     const [previewScale, setPreviewScale] = useState(0.9);
     const [reslips, setReslips] = useState<any[]>([]);
     const [showReslipImport, setShowReslipImport] = useState(false);
@@ -69,12 +70,39 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
         return () => { unsubPO(); unsubSlips(); };
     }, []);
 
+    const statusCounts = useMemo(() => ({
+        all: orders.length,
+        draft: orders.filter(o => o.status === 'draft' || !o.status).length,
+        ordered: orders.filter(o => o.status === 'ordered').length,
+        received: orders.filter(o => o.status === 'received').length,
+    }), [orders]);
+
     const filteredOrders = useMemo(() => {
-        return orders.filter(o =>
-            o.supplierName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            (o.note || '').toLowerCase().includes(searchQuery.toLowerCase())
-        );
-    }, [orders, searchQuery]);
+        return orders.filter(o => {
+            if (statusFilter !== 'all') {
+                const st = o.status || 'draft';
+                if (st !== statusFilter) return false;
+            }
+            return (
+                (o.supplierName || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+                (o.note || '').toLowerCase().includes(searchQuery.toLowerCase())
+            );
+        });
+    }, [orders, searchQuery, statusFilter]);
+
+    const getStatusLabel = (status?: POStatus) => {
+        if (status === 'received') return '入荷済';
+        if (status === 'ordered') return '注文済(入荷待ち)';
+        if (status === 'cancelled') return 'キャンセル';
+        return '下書き';
+    };
+
+    const getStatusBadgeClass = (status?: POStatus) => {
+        if (status === 'received') return 'bg-blue-100 text-blue-700';
+        if (status === 'ordered') return 'bg-emerald-100 text-emerald-700';
+        if (status === 'cancelled') return 'bg-rose-100 text-rose-700';
+        return 'bg-slate-100 text-slate-700';
+    };
 
     const isNewDraft = Boolean(selectedOrder && !selectedOrder.id);
 
@@ -330,6 +358,43 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
         }
     };
 
+    const handleChangeStatus = async (newStatus: POStatus, skipConfirm = false) => {
+        if (!selectedOrder || !selectedOrder.id || isSaving) return;
+        const confirmMessages: Partial<Record<POStatus, string>> = {
+            ordered: 'この発注書を「注文済（入荷待ち）」にしますか？',
+            draft: 'この発注書を「下書き」に戻しますか？',
+            cancelled: 'この発注書を「キャンセル」にしますか？',
+        };
+        if (!skipConfirm && confirmMessages[newStatus]) {
+            if (!window.confirm(confirmMessages[newStatus])) return;
+        }
+        setIsSaving(true);
+        try {
+            const updated: PurchaseOrder = { ...selectedOrder, status: newStatus };
+            await storage.updatePurchaseOrder(selectedOrder.id, updated);
+            setSelectedOrder(updated);
+        } catch (err) {
+            console.error('Update PO Status Error:', err);
+            alert('ステータスの更新中にエラーが発生しました。');
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    const handlePrint = () => {
+        setPreviewScale(1);
+        const shouldAskOrdered = Boolean(selectedOrder?.id && !isEditing && (selectedOrder.status === 'draft' || !selectedOrder.status));
+        setTimeout(() => {
+            window.print();
+            setPreviewScale(0.9);
+            if (shouldAskOrdered) {
+                if (window.confirm('発注書を印刷しました。ステータスを「注文済（入荷待ち）」に変更しますか？')) {
+                    handleChangeStatus('ordered', true);
+                }
+            }
+        }, 100);
+    };
+
     const handleReceive = async () => {
         if (!selectedOrder) return;
         if (selectedOrder.status === 'received') return alert('既に完了しています');
@@ -400,28 +465,57 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                 <Search className="absolute left-3 top-2.5 text-slate-400" size={16} />
                                 <input value={searchQuery} onChange={e => setSearchQuery(e.target.value)} placeholder="発注先・メモで検索..." className="w-full pl-10 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold outline-none" />
                             </div>
+                            <div className="grid grid-cols-4 gap-1 bg-slate-100 p-1 rounded-xl">
+                                {([
+                                    { key: 'all', label: '全て', count: statusCounts.all },
+                                    { key: 'draft', label: '下書き', count: statusCounts.draft },
+                                    { key: 'ordered', label: '入荷待', count: statusCounts.ordered },
+                                    { key: 'received', label: '入荷済', count: statusCounts.received },
+                                ] as const).map(tab => (
+                                    <button
+                                        key={tab.key}
+                                        onClick={() => setStatusFilter(tab.key)}
+                                        className={`py-1.5 px-1 rounded-lg text-[10px] font-black transition-all flex flex-col items-center leading-tight ${statusFilter === tab.key
+                                            ? tab.key === 'ordered'
+                                                ? 'bg-emerald-600 text-white shadow-sm'
+                                                : 'bg-white text-slate-900 shadow-sm'
+                                            : 'text-slate-500 hover:text-slate-700'
+                                            }`}
+                                    >
+                                        <span>{tab.label}</span>
+                                        <span className={`text-[9px] font-mono ${statusFilter === tab.key ? (tab.key === 'ordered' ? 'text-emerald-100' : 'text-slate-500') : 'text-slate-400'}`}>
+                                            ({tab.count})
+                                        </span>
+                                    </button>
+                                ))}
+                            </div>
                         </div>
                         <div className="flex-1 overflow-y-auto p-4 space-y-3">
-                            {filteredOrders.map(o => (
-                                <div
-                                    key={o.id}
-                                    onClick={() => handleSelectOrder(o)}
-                                    className={`p-4 rounded-2xl border transition-all cursor-pointer ${selectedOrder?.id === o.id ? 'bg-emerald-50 border-emerald-300 shadow-md' : 'bg-white hover:border-emerald-200 shadow-sm'}`}
-                                >
-                                    <div className="flex justify-between items-start mb-2">
-                                        <span className="text-[10px] font-black text-slate-400 font-mono">#{o.id.slice(-6).toUpperCase()}</span>
-                                        <span className={`text-[9px] font-black px-2 py-0.5 rounded-full uppercase ${o.status === 'received' ? 'bg-blue-100 text-blue-700' :
-                                            o.status === 'ordered' ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-700'}`}>
-                                            {o.status === 'received' ? '入荷済' : o.status === 'ordered' ? '注文済' : '下書き'}
-                                        </span>
-                                    </div>
-                                    <h4 className="font-black text-slate-900 text-sm truncate">{o.supplierName}</h4>
-                                    <div className="mt-3 flex justify-between items-end">
-                                        <span className="text-[10px] text-slate-400 font-bold">{o.orderDate}</span>
-                                        <span className="text-sm font-black text-emerald-600 font-mono">¥{safeNum(o.grandTotal).toLocaleString()}</span>
-                                    </div>
+                            {filteredOrders.length === 0 ? (
+                                <div className="py-12 text-center text-slate-400 text-xs font-bold">
+                                    該当する発注書はありません
                                 </div>
-                            ))}
+                            ) : (
+                                filteredOrders.map(o => (
+                                    <div
+                                        key={o.id}
+                                        onClick={() => handleSelectOrder(o)}
+                                        className={`p-4 rounded-2xl border transition-all cursor-pointer ${selectedOrder?.id === o.id ? 'bg-emerald-50 border-emerald-300 shadow-md' : 'bg-white hover:border-emerald-200 shadow-sm'}`}
+                                    >
+                                        <div className="flex justify-between items-start mb-2">
+                                            <span className="text-[10px] font-black text-slate-400 font-mono">#{o.id.slice(-6).toUpperCase()}</span>
+                                            <span className={`text-[9px] font-black px-2 py-0.5 rounded-full ${getStatusBadgeClass(o.status)}`}>
+                                                {getStatusLabel(o.status)}
+                                            </span>
+                                        </div>
+                                        <h4 className="font-black text-slate-900 text-sm truncate">{o.supplierName}</h4>
+                                        <div className="mt-3 flex justify-between items-end">
+                                            <span className="text-[10px] text-slate-400 font-bold">{o.orderDate}</span>
+                                            <span className="text-sm font-black text-emerald-600 font-mono">¥{safeNum(o.grandTotal).toLocaleString()}</span>
+                                        </div>
+                                    </div>
+                                ))
+                            )}
                         </div>
                     </div>
 
@@ -431,7 +525,7 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                             <div className="space-y-6 w-full flex flex-col items-center">
                                 {/* Top Actions */}
                                 <div className="flex justify-between items-center bg-white p-4 rounded-2xl shadow-xl w-full max-w-[210mm] no-print">
-                                    <div className="flex gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
                                         {isEditing ? (
                                             <>
                                                 <button onClick={handleSave} disabled={isSaving} className="bg-emerald-600 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg disabled:opacity-50"><Save size={18} /> {isSaving ? '保存中...' : '保存'}</button>
@@ -447,16 +541,39 @@ export const PurchaseOrderManager: React.FC<PurchaseOrderManagerProps> = ({ mast
                                                 )}
                                             </>
                                         ) : (
-                                            <button onClick={() => setIsEditing(true)} className="bg-slate-900 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg"><Edit3 size={18} /> 編集</button>
-                                        )}
-                                        {selectedOrder.id && selectedOrder.status !== 'received' && !isEditing && (
-                                            <button onClick={handleReceive} className="bg-blue-600 text-white px-6 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg hover:bg-blue-700"><CheckCircle2 size={18} /> 入荷完了処理</button>
+                                            <>
+                                                <span className={`text-[11px] font-black px-3 py-1.5 rounded-xl ${getStatusBadgeClass(selectedOrder.status)}`}>
+                                                    {getStatusLabel(selectedOrder.status)}
+                                                </span>
+                                                <button onClick={() => setIsEditing(true)} className="bg-slate-900 text-white px-5 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg"><Edit3 size={16} /> 編集</button>
+                                                {selectedOrder.id && (selectedOrder.status === 'draft' || !selectedOrder.status) && (
+                                                    <button
+                                                        onClick={() => handleChangeStatus('ordered')}
+                                                        disabled={isSaving}
+                                                        className="bg-emerald-600 text-white px-5 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg hover:bg-emerald-700 disabled:opacity-50"
+                                                    >
+                                                        <Send size={16} /> 注文済みにする
+                                                    </button>
+                                                )}
+                                                {selectedOrder.id && selectedOrder.status === 'ordered' && (
+                                                    <button
+                                                        onClick={() => handleChangeStatus('draft')}
+                                                        disabled={isSaving}
+                                                        className="bg-slate-100 text-slate-700 px-4 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 hover:bg-slate-200 disabled:opacity-50"
+                                                    >
+                                                        <RotateCcw size={15} /> 下書きに戻す
+                                                    </button>
+                                                )}
+                                                {selectedOrder.id && selectedOrder.status !== 'received' && selectedOrder.status !== 'cancelled' && (
+                                                    <button onClick={handleReceive} disabled={isSaving} className="bg-blue-600 text-white px-5 py-2 rounded-xl text-xs font-black flex items-center gap-2 shadow-lg hover:bg-blue-700 disabled:opacity-50"><CheckCircle2 size={16} /> 入荷完了処理</button>
+                                                )}
+                                            </>
                                         )}
                                     </div>
                                     <div className="flex gap-2 text-slate-400">
-                                        <button onClick={() => { setPreviewScale(1); setTimeout(() => window.print(), 100); }} className="p-2 hover:bg-slate-100 rounded-xl"><Printer size={24} /></button>
+                                        <button onClick={handlePrint} title="印刷" className="p-2 hover:bg-slate-100 rounded-xl"><Printer size={24} /></button>
                                         {selectedOrder.id && (
-                                            <button onClick={handleDeleteOrder} className="p-2 hover:bg-rose-50 text-rose-500 rounded-xl"><Trash2 size={24} /></button>
+                                            <button onClick={handleDeleteOrder} title="削除" className="p-2 hover:bg-rose-50 text-rose-500 rounded-xl"><Trash2 size={24} /></button>
                                         )}
                                     </div>
                                 </div>
