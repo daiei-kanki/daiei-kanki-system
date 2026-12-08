@@ -48,6 +48,10 @@ const EstimateCoverPage = ({ estimate, isEditing, onUpdateMeta, pageTotals, sett
   settings: AppSettings | null
 }) => {
   const info = settings || DEFAULT_COMPANY_INFO;
+  const computedTotal = pageTotals.reduce((s, p) => s + p.total, 0);
+  const displayTotal = computedTotal > 0 || (estimate.items || []).length > 0 ? computedTotal : Math.round(estimate.totalAmount || 0);
+  const displayTax = Math.round(displayTotal * 0.1);
+  const displayGrandTotal = displayTotal + displayTax;
   return (
     <div className="bg-white p-10 print:p-[15mm] text-slate-900 flex flex-col justify-between h-full w-full box-border min-h-[280mm]">
       <div className="w-full">
@@ -125,7 +129,7 @@ const EstimateCoverPage = ({ estimate, isEditing, onUpdateMeta, pageTotals, sett
                 <td className="px-3 text-right font-mono font-bold">¥{pt.total.toLocaleString()}</td>
               </tr>
             ))}
-            {Array.from({ length: Math.max(0, 16 - pageTotals.length) }).map((_, i) => (
+            {Array.from({ length: Math.max(0, 14 - pageTotals.length) }).map((_, i) => (
               <tr key={`empty-${i}`} className="border-b border-slate-200" style={{ height: '9mm' }}>
                 <td className="border-r"></td>
                 <td></td>
@@ -134,12 +138,16 @@ const EstimateCoverPage = ({ estimate, isEditing, onUpdateMeta, pageTotals, sett
           </tbody>
           <tfoot>
             <tr className="bg-slate-50 font-bold border-t-2 border-slate-900">
-              <td className="py-2.5 px-3 text-right border-r text-[10px] uppercase">小計 (税抜)</td>
-              <td className="py-2.5 px-3 text-right font-mono text-base">¥{(estimate.totalAmount || 0).toLocaleString()}</td>
+              <td className="py-2 px-3 text-right border-r text-[10px] uppercase">小計 (税抜)</td>
+              <td className="py-2 px-3 text-right font-mono text-base">¥{displayTotal.toLocaleString()}</td>
             </tr>
-            <tr className="bg-slate-50 font-bold">
-              <td className="py-2.5 px-3 text-right border-r text-[10px] uppercase">消費税 (10%)</td>
-              <td className="py-2.5 px-3 text-right font-mono text-base">¥{(estimate.taxAmount || 0).toLocaleString()}</td>
+            <tr className="bg-slate-50 font-bold border-t border-slate-200">
+              <td className="py-2 px-3 text-right border-r text-[10px] uppercase">消費税 (10%)</td>
+              <td className="py-2 px-3 text-right font-mono text-base">¥{displayTax.toLocaleString()}</td>
+            </tr>
+            <tr className="bg-slate-900 text-white font-black border-t-2 border-slate-900">
+              <td className="py-2.5 px-3 text-right border-r border-slate-700 text-xs uppercase tracking-wider">御見積合計金額 (税込)</td>
+              <td className="py-2.5 px-3 text-right font-mono text-lg">¥{displayGrandTotal.toLocaleString()}</td>
             </tr>
           </tfoot>
         </table>
@@ -180,7 +188,7 @@ const EstimateItemRow = React.memo(({
   setSuggestionType: (type: 'name' | 'model' | null) => void,
   setQuery: (q: string) => void
 }) => {
-  const amount = item ? (item.appliedPrice || 0) * (item.quantity || 0) : 0;
+  const amount = item ? Math.round((item.appliedPrice || 0) * (item.quantity || 0)) : 0;
 
   if (!item && !isEditing) {
     return (
@@ -580,6 +588,10 @@ const EstimateDetailPage = React.memo(({ estimate, pageNumber, settings }: {
   settings: AppSettings | null,
 }) => {
   const info = settings || DEFAULT_COMPANY_INFO;
+  const computedTotal = pageTotals.reduce((s, p) => s + p.total, 0);
+  const displayTotal = computedTotal > 0 || (estimate.items || []).length > 0 ? computedTotal : Math.round(estimate.totalAmount || 0);
+  const displayTax = Math.round(displayTotal * 0.1);
+  const displayGrandTotal = displayTotal + displayTax;
   const pageItems = (estimate.items || []).slice((pageNumber - 1) * 16, pageNumber * 16);
   const paddedItems = [...Array(16)].map((_, i) => pageItems[i]);
 
@@ -618,7 +630,7 @@ const EstimateDetailPage = React.memo(({ estimate, pageNumber, settings }: {
                 <td className="text-center border-r text-[10px]">{item?.unit || ''}</td>
                 <td className="text-right px-2 border-r text-[10px] text-slate-400 font-mono">{item?.listPrice ? item.listPrice.toLocaleString() : ''}</td>
                 <td className="text-right px-2 border-r text-[10px] font-mono font-bold">{item?.appliedPrice ? item.appliedPrice.toLocaleString() : ''}</td>
-                <td className="text-right px-2 text-[10px] font-mono">{item ? ((item.appliedPrice || 0) * (item.quantity || 0)).toLocaleString() : ''}</td>
+                <td className="text-right px-2 text-[10px] font-mono">{item ? Math.round((item.appliedPrice || 0) * (item.quantity || 0)).toLocaleString() : ''}</td>
               </tr>
             ))}
           </tbody>
@@ -677,8 +689,10 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
   }, [estimates, searchQuery]);
 
   const recalculate = useCallback((items: SlipItem[], meta: Partial<Estimate>) => {
-    const total = items.reduce((s, i) => s + ((i.appliedPrice || 0) * (i.quantity || 0)), 0);
-    setSelectedEstimate(prev => prev ? { ...prev, ...meta, items, totalAmount: total, taxAmount: Math.round(total * 0.1), grandTotal: Math.round(total * 1.1) } : null);
+    const total = items.reduce((s, i) => s + Math.round((i.appliedPrice || 0) * (i.quantity || 0)), 0);
+    const tax = Math.round(total * 0.1);
+    const grand = total + tax;
+    setSelectedEstimate(prev => prev ? { ...prev, ...meta, items, totalAmount: total, taxAmount: tax, grandTotal: grand } : null);
   }, []);
 
   const createEmptyItem = useCallback((idx: number): SlipItem => ({
@@ -977,7 +991,7 @@ export const EstimateManager: React.FC<EstimateManagerProps> = ({ onClose, onCon
                     <EstimateCoverPage estimate={selectedEstimate} isEditing={false} onUpdateMeta={handleUpdateMeta}
                       pageTotals={Array.from({ length: Math.max(1, Math.ceil((selectedEstimate.items || []).length / 16)) }).map((_, i) => ({
                         page: i + 1,
-                        total: (selectedEstimate.items || []).slice(i * 16, i * 16 + 16).reduce((s, item) => s + (item.appliedPrice || 0) * (item.quantity || 0), 0)
+                        total: (selectedEstimate.items || []).slice(i * 16, i * 16 + 16).reduce((s, item) => s + Math.round((item.appliedPrice || 0) * (item.quantity || 0)), 0)
                       }))}
                       settings={settings}
                     />

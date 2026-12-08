@@ -918,8 +918,12 @@ const App: React.FC = () => {
                                 totalAmount: 0, taxAmount: 0, grandTotal: 0, status: 'pending', deliveryTime: 'none', deliveryDestination: 'none',
                                 slipNumber: `EST-${Math.random().toString(36).substring(2, 8).toUpperCase()}`
                             };
-                            // 再計算した合計をセット
-                            newEst.totalAmount = newEst.items.reduce((s, i) => s + (i.appliedPrice * i.quantity), 0);
+                            // 再計算した合計をセット（No.96: 行ごとに円丸め、税込 = 税抜 + 税で1円ズレを防止）
+                            const estTotal = newEst.items.reduce((s, i) => s + Math.round((i.appliedPrice || 0) * (i.quantity || 0)), 0);
+                            const estTax = Math.round(estTotal * 0.1);
+                            newEst.totalAmount = estTotal;
+                            newEst.taxAmount = estTax;
+                            newEst.grandTotal = estTotal + estTax;
                             await storage.addEstimate(newEst);
                             setIsEstimateManagerOpen(true);
                         }}
