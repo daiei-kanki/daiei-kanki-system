@@ -1686,11 +1686,14 @@ export const SlipManager: React.FC<{
         `${normalizeForSearch((cust || '').trim())}__${normalizeForSearch((site || '').trim())}`;
     const makeMaintainedRowKey = (cust: string, itemId: string) =>
         `${normalizeForSearch((cust || '').trim())}__${itemId}`;
+    const makeMaintainedPairKey = (oldPrice: number, newPrice: number) =>
+        `${oldPrice}__${newPrice}`;
 
     const lastCheckedScopeRef = useRef<string>(makeRecalcScopeKey(defaultCustomer || '', defaultSite || ''));
-    const maintainedScopeRef = useRef<Map<string, { oldPrice: number; newPrice: number }>>(new Map());
+    const maintainedScopeRef = useRef<Map<string, Set<string>>>(new Map());
     const justPickedCustomerRef = useRef<boolean>(false);
     const justPickedSiteRef = useRef<boolean>(false);
+    const pendingSaveClickRef = useRef<boolean>(false);
     const hasCheckedInitialCartRef = useRef<boolean>(false);
     const prevActiveModeRef = useRef<'sales' | 'return'>(activeMode);
     const isRecalcModalOpenRef = useRef<boolean>(false);
@@ -1742,11 +1745,11 @@ export const SlipManager: React.FC<{
     }, [cart.length]);
 
     const buildRecalcRows = useCallback((targetCust: string, targetSiteVal: string): RecalcRow[] => {
-        if (cart.length === 0 || activeMode !== 'sales' || editingSlipId || reslipToDeleteId) return [];
+        if (cart.length === 0 || activeMode !== 'sales' || editingSlipId) return [];
         const rows: RecalcRow[] = [];
         cart.forEach((item, idx) => {
-            // 返品履歴由来の行は再計算対象に入れない
-            if ((item as any).historyMonth) return;
+            // 返品履歴由来の行・欠品伝票から引き継いだ行は再計算対象に入れない
+            if ((item as any).historyMonth || (item as any)._isReslipRow) return;
             const realId = (item as any).originalMaterialId || (item.id.includes('__') ? item.id.split('__')[0] : item.id);
             const master = masterItems.find(mi => mi.id === realId);
             if (!master) return;
@@ -1771,19 +1774,19 @@ export const SlipManager: React.FC<{
             }
         });
         return rows;
-    }, [cart, activeMode, editingSlipId, reslipToDeleteId, masterItems, pricingRules]);
+    }, [cart, activeMode, editingSlipId, masterItems, pricingRules]);
 
     const isRowMaintained = useCallback((targetCust: string, itemId: string, oldPrice: number, newPrice: number): boolean => {
-        const saved = maintainedScopeRef.current.get(makeMaintainedRowKey(targetCust, itemId));
-        return Boolean(saved && saved.oldPrice === oldPrice && saved.newPrice === newPrice);
+        const pairs = maintainedScopeRef.current.get(makeMaintainedRowKey(targetCust, itemId));
+        return Boolean(pairs && pairs.has(makeMaintainedPairKey(oldPrice, newPrice)));
     }, []);
 
     const markRowsMaintained = useCallback((targetCust: string, rows: RecalcRow[]) => {
         rows.forEach(r => {
-            maintainedScopeRef.current.set(makeMaintainedRowKey(targetCust, r.itemId), {
-                oldPrice: r.oldPrice,
-                newPrice: r.newPrice
-            });
+            const key = makeMaintainedRowKey(targetCust, r.itemId);
+            const existing = maintainedScopeRef.current.get(key) || new Set<string>();
+            existing.add(makeMaintainedPairKey(r.oldPrice, r.newPrice));
+            maintainedScopeRef.current.set(key, existing);
         });
     }, []);
 
@@ -1800,7 +1803,7 @@ export const SlipManager: React.FC<{
 
     const openRecalcModal = useCallback((targetCust: string, targetSiteVal: string, reason: RecalcReason) => {
         if (isRecalcModalOpenRef.current) return;
-        if (cart.length === 0 || activeMode !== 'sales' || editingSlipId || reslipToDeleteId) return;
+        if (cart.length === 0 || activeMode !== 'sales' || editingSlipId) return;
         const rows = buildRecalcRows(targetCust, targetSiteVal);
         if (rows.length === 0) {
             if (reason === 'manual') {
@@ -1814,7 +1817,7 @@ export const SlipManager: React.FC<{
             targetSite: targetSiteVal,
             rows
         });
-    }, [cart.length, activeMode, editingSlipId, reslipToDeleteId, buildRecalcRows, setRecalcModal]);
+    }, [cart.length, activeMode, editingSlipId, buildRecalcRows, setRecalcModal]);
 
     const handleRecalculateCartPrices = useCallback(() => {
         openRecalcModal(customerName, siteName, 'manual');
@@ -1865,7 +1868,7 @@ export const SlipManager: React.FC<{
         const nextKey = makeRecalcScopeKey(trimmedCust, trimmedSite);
         if (nextKey === lastCheckedScopeRef.current) return;
         lastCheckedScopeRef.current = nextKey;
-        if (activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && trimmedCust) {
+        if (activeMode === 'sales' && !editingSlipId && cart.length > 0 && trimmedCust) {
             // 見積・手打ち（ロック済み）や維持済みの行だけが異なる場合は自動で窓を出さない（手動の「単価を再計算」からはいつでも確認可）
             const unverified = getUnverifiedUnlockedRows(trimmedCust, trimmedSite);
             if (unverified && unverified.length > 0) {
@@ -1877,14 +1880,14 @@ export const SlipManager: React.FC<{
                 });
             }
         }
-    }, [activeMode, editingSlipId, reslipToDeleteId, cart.length, getUnverifiedUnlockedRows, setRecalcModal]);
+    }, [activeMode, editingSlipId, cart.length, getUnverifiedUnlockedRows, setRecalcModal]);
 
     // 開いた時点で別顧客・別現場の未確認単価が残っている場合（資材管理側で顧客を替えて追加したケース等）に確認窓を出す
     useEffect(() => {
         if (hasCheckedInitialCartRef.current) return;
         if (masterItems.length === 0) return;
         hasCheckedInitialCartRef.current = true;
-        if (activeTab === 'create' && activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && customerName.trim()) {
+        if (activeTab === 'create' && activeMode === 'sales' && !editingSlipId && cart.length > 0 && customerName.trim()) {
             const unverified = getUnverifiedUnlockedRows(customerName, siteName);
             if (unverified && unverified.length > 0) {
                 lastCheckedScopeRef.current = makeRecalcScopeKey(customerName, siteName);
@@ -1896,14 +1899,14 @@ export const SlipManager: React.FC<{
                 });
             }
         }
-    }, [masterItems.length, activeTab, activeMode, editingSlipId, reslipToDeleteId, cart.length, customerName, siteName, getUnverifiedUnlockedRows, setRecalcModal]);
+    }, [masterItems.length, activeTab, activeMode, editingSlipId, cart.length, customerName, siteName, getUnverifiedUnlockedRows, setRecalcModal]);
 
     // 返品処理で顧客・現場を変更してから通常出庫へ戻した場合も単価差を確認する
     useEffect(() => {
         const prevMode = prevActiveModeRef.current;
         prevActiveModeRef.current = activeMode;
         if (isRecalcModalOpenRef.current) return;
-        if (prevMode === 'return' && activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && customerName.trim()) {
+        if (prevMode === 'return' && activeMode === 'sales' && !editingSlipId && cart.length > 0 && customerName.trim()) {
             lastCheckedScopeRef.current = makeRecalcScopeKey(customerName, siteName);
             const unverified = getUnverifiedUnlockedRows(customerName, siteName);
             if (unverified && unverified.length > 0) {
@@ -1915,7 +1918,7 @@ export const SlipManager: React.FC<{
                 });
             }
         }
-    }, [activeMode, editingSlipId, reslipToDeleteId, cart.length, customerName, siteName, getUnverifiedUnlockedRows, setRecalcModal]);
+    }, [activeMode, editingSlipId, cart.length, customerName, siteName, getUnverifiedUnlockedRows, setRecalcModal]);
 
     const handleManualAdd = useCallback(() => {
         const newItem: SlipItem = {
@@ -2013,7 +2016,7 @@ export const SlipManager: React.FC<{
         }
 
         // No.116: 新規出庫保存時に、未確認かつロック無しの明細単価が現在の顧客・現場の単価と異なる場合は保存を止めて確認窓を出す
-        if (activeMode === 'sales' && !editingSlipId && !reslipToDeleteId) {
+        if (activeMode === 'sales' && !editingSlipId) {
             const unverifiedRows = getUnverifiedUnlockedRows(customerName, siteName);
             if (unverifiedRows && unverifiedRows.length > 0) {
                 lastCheckedScopeRef.current = makeRecalcScopeKey(customerName, siteName);
@@ -2109,7 +2112,7 @@ export const SlipManager: React.FC<{
                     ? ((i.orderDate && prevOrderDate && i.orderDate !== prevOrderDate) ? i.orderDate : orderDate)
                     : orderDate;
 
-                const { _isNewRow, _deliveredManual, _priceLocked, ...cleanItem } = i as any;
+                const { _isNewRow, _deliveredManual, _priceLocked, _isReslipRow, ...cleanItem } = i as any;
                 return { ...cleanItem, id: realId, quantity: qty, deliveredQuantity: finalDeliveredQty, date: finalItemDate, orderDate: finalOrderDate };
             });
 
@@ -2960,15 +2963,16 @@ export const SlipManager: React.FC<{
         setDest(s.deliveryDestination);
         // 備考から "[欠品分再伝票]" タグを除去してセット
         setNote((s.note || '').replace(' [欠品分再伝票]', '').replace('[欠品分再伝票]', '').trim());
-        // カートに欠品品目をセット（IDをユニーク化して再利用可能にする）
+        // カートに欠品品目をセット（IDをユニーク化して再利用可能にする。欠品由来の行だけ再計算対象外とするため _isReslipRow を付与）
         onUpdateCart(s.items.map(item => ({
             ...item,
             quantity: item.quantity, // 欠品数（不足数）をそのまま受注数にセット
             deliveredQuantity: undefined, // 出庫数はまだ未確定
             date: s.date,
             orderDate: s.orderDate || s.date,
-            id: `${item.id}__${generateId()}`
-        })));
+            id: `${item.id}__${generateId()}`,
+            _isReslipRow: true
+        } as any)));
         // 保存完了後に元の欠品伝票を削除するよう予約
         setReslipToDeleteId(s.id);
         handleTabChange('create');
@@ -3068,6 +3072,39 @@ export const SlipManager: React.FC<{
                         tabIndex={-1}
                         role="dialog"
                         aria-modal="true"
+                        aria-label="単価の再計算確認"
+                        onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setRecalcModal(null);
+                                return;
+                            }
+                            if (e.key === 'Tab') {
+                                const frame = recalcFrameRef.current;
+                                if (!frame) return;
+                                const focusables = Array.from(
+                                    frame.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')
+                                ).filter(el => el.offsetParent !== null);
+                                if (focusables.length === 0) {
+                                    e.preventDefault();
+                                    frame.focus();
+                                    return;
+                                }
+                                const first = focusables[0];
+                                const last = focusables[focusables.length - 1];
+                                if (e.shiftKey) {
+                                    if (document.activeElement === frame || document.activeElement === first) {
+                                        e.preventDefault();
+                                        last.focus();
+                                    }
+                                } else {
+                                    if (document.activeElement === last) {
+                                        e.preventDefault();
+                                        first.focus();
+                                    }
+                                }
+                            }
+                        }}
                         className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden focus:outline-none"
                     >
                         <div className="p-5 border-b bg-blue-50/70 flex justify-between items-center">
@@ -3094,7 +3131,7 @@ export const SlipManager: React.FC<{
                                     </p>
                                 )}
                             </div>
-                            <button type="button" onClick={handleDismissRecalcModal} className="p-2 hover:bg-slate-200 rounded-xl">
+                            <button type="button" aria-label="閉じる" onClick={() => setRecalcModal(null)} className="p-2 hover:bg-slate-200 rounded-xl">
                                 <X size={18} />
                             </button>
                         </div>
@@ -3521,7 +3558,7 @@ export const SlipManager: React.FC<{
                             <div className="lg:col-span-2 space-y-4">
                                 <div className="bg-white p-8 rounded-[2.5rem] border shadow-sm space-y-6">
                                     <div className="grid grid-cols-2 gap-4">
-                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} onBlur={e => { setShowSuggestions(false); if (justPickedCustomerRef.current) { justPickedCustomerRef.current = false; return; } const isGoingToSave = Boolean((e.relatedTarget as HTMLElement | null)?.closest?.('[data-save-slip-btn="true"]')); promptRecalcIfScopeChanged(e.target.value, siteName, isGoingToSave ? 'save_check' : 'customer_change'); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onMouseDown={() => { justPickedCustomerRef.current = true; setCustomerName(c.name); setShowSuggestions(false); promptRecalcIfScopeChanged(c.name, siteName, 'customer_change'); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
+                                        <div className="relative"><label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1 block">顧客名 <span className="text-rose-500">*</span></label><input value={customerName} onChange={e => { setCustomerName(e.target.value); setShowSuggestions(true); }} onBlur={e => { setShowSuggestions(false); if (justPickedCustomerRef.current) { justPickedCustomerRef.current = false; return; } const isGoingToSave = pendingSaveClickRef.current || Boolean((e.relatedTarget as HTMLElement | null)?.closest?.('[data-save-slip-btn="true"]')); if (isGoingToSave) pendingSaveClickRef.current = false; promptRecalcIfScopeChanged(e.target.value, siteName, isGoingToSave ? 'save_check' : 'customer_change'); }} className="w-full px-4 py-3 bg-slate-50 border rounded-2xl font-bold focus:ring-2 focus:ring-blue-500" placeholder="顧客を検索" />{showSuggestions && filteredSuggestions.length > 0 && (<div className="absolute z-10 w-full bg-white border shadow-lg rounded-2xl mt-1 overflow-hidden">{filteredSuggestions.map(c => <div key={c.id} onMouseDown={() => { justPickedCustomerRef.current = true; setCustomerName(c.name); setShowSuggestions(false); promptRecalcIfScopeChanged(c.name, siteName, 'customer_change'); }} className="p-4 hover:bg-blue-50 cursor-pointer text-sm font-bold border-b last:border-0">{c.name}</div>)}</div>)}</div>
                                         <div className="relative">
                                             <label className={`text-[10px] font-black uppercase tracking-widest mb-1 block ${activeMode === 'return' ? 'text-rose-500' : 'text-slate-400'}`}>
                                                 現場名 {activeMode === 'return' && <span className="text-rose-500 normal-case font-bold">（返品時は必ず選択）</span>}
@@ -3538,7 +3575,8 @@ export const SlipManager: React.FC<{
                                                             justPickedSiteRef.current = false;
                                                             return;
                                                         }
-                                                        const isGoingToSave = Boolean((e.relatedTarget as HTMLElement | null)?.closest?.('[data-save-slip-btn="true"]'));
+                                                        const isGoingToSave = pendingSaveClickRef.current || Boolean((e.relatedTarget as HTMLElement | null)?.closest?.('[data-save-slip-btn="true"]'));
+                                                        if (isGoingToSave) pendingSaveClickRef.current = false;
                                                         promptRecalcIfScopeChanged(customerName, e.target.value, isGoingToSave ? 'save_check' : 'site_change');
                                                     }}
                                                     className={`w-full pl-8 pr-4 py-3 bg-slate-50 border-2 rounded-2xl font-bold focus:outline-none transition-all ${activeMode === 'return' ? 'border-rose-200 focus:ring-2 focus:ring-rose-400 focus:border-rose-400' : 'border-slate-200 focus:ring-2 focus:ring-blue-500'}`}
@@ -3622,7 +3660,7 @@ export const SlipManager: React.FC<{
                                             <div className="flex justify-between items-center mb-6">
                                                 <h3 className="text-sm font-black flex items-center gap-2"><ShoppingCart size={18} className="text-blue-600" /> 出庫資材リスト ({cart.length})</h3>
                                                 <div className="flex flex-wrap gap-2">
-                                                    {activeMode === 'sales' && !editingSlipId && !reslipToDeleteId && cart.length > 0 && (
+                                                    {activeMode === 'sales' && !editingSlipId && cart.some(i => !(i as any)._isReslipRow) && (
                                                         <button onClick={handleRecalculateCartPrices} type="button" className="flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-[10px] font-black hover:bg-blue-100 transition-all">
                                                             <RotateCcw size={13} /> 単価を再計算
                                                         </button>
@@ -3819,7 +3857,16 @@ export const SlipManager: React.FC<{
                             </div>
                             <div className="bg-white p-8 rounded-[2.5rem] border flex flex-col gap-6 shadow-xl sticky top-0 h-fit">
                                 <h3 className="font-black border-b pb-4 text-slate-700 uppercase tracking-widest text-xs">出庫アクション</h3>
-                                <button data-save-slip-btn="true" onClick={handleSave} disabled={isSaving || cart.length === 0} className={`w-full py-5 ${activeMode === 'return' ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-200' : 'bg-blue-600 hover:bg-blue-700 shadow-blue-200'} text-white font-black rounded-2xl shadow-2xl transition-all active:scale-95 disabled:bg-slate-300 uppercase tracking-widest text-sm`}>
+                                <button
+                                    data-save-slip-btn="true"
+                                    onMouseDown={() => {
+                                        pendingSaveClickRef.current = true;
+                                        window.setTimeout(() => { pendingSaveClickRef.current = false; }, 300);
+                                    }}
+                                    onClick={handleSave}
+                                    disabled={isSaving || cart.length === 0}
+                                    className={`w-full py-5 ${activeMode === 'return' ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-200' : 'bg-blue-600 hover:bg-blue-700 shadow-blue-200'} text-white font-black rounded-2xl shadow-2xl transition-all active:scale-95 disabled:bg-slate-300 uppercase tracking-widest text-sm`}
+                                >
                                     {isSaving ? <Loader2 className="animate-spin mx-auto" /> : (editingSlipId ? '修正内容で確定' : (activeMode === 'return' ? '返品伝票を保存' : '出庫伝票を保存'))}
                                 </button>
                                 {editingSlipId ? (
