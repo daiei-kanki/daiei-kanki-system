@@ -1748,8 +1748,8 @@ export const SlipManager: React.FC<{
         if (cart.length === 0 || activeMode !== 'sales' || editingSlipId) return [];
         const rows: RecalcRow[] = [];
         cart.forEach((item, idx) => {
-            // 返品履歴由来の行・欠品伝票から引き継いだ行は再計算対象に入れない
-            if ((item as any).historyMonth || (item as any)._isReslipRow) return;
+            // 返品履歴由来の行・欠品分再作成中（reslipToDeleteId が有効な間）の欠品由来行は再計算対象に入れない
+            if ((item as any).historyMonth || (reslipToDeleteId && (item as any)._isReslipRow)) return;
             const realId = (item as any).originalMaterialId || (item.id.includes('__') ? item.id.split('__')[0] : item.id);
             const master = masterItems.find(mi => mi.id === realId);
             if (!master) return;
@@ -1774,7 +1774,7 @@ export const SlipManager: React.FC<{
             }
         });
         return rows;
-    }, [cart, activeMode, editingSlipId, masterItems, pricingRules]);
+    }, [cart, activeMode, editingSlipId, masterItems, pricingRules, reslipToDeleteId]);
 
     const isRowMaintained = useCallback((targetCust: string, itemId: string, oldPrice: number, newPrice: number): boolean => {
         const pairs = maintainedScopeRef.current.get(makeMaintainedRowKey(targetCust, itemId));
@@ -3066,7 +3066,15 @@ export const SlipManager: React.FC<{
     return (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
             {recalcModal && (
-                <div className="fixed inset-0 z-[130] bg-slate-900/75 flex items-center justify-center p-4">
+                <div
+                    className="fixed inset-0 z-[130] bg-slate-900/75 flex items-center justify-center p-4"
+                    onMouseDown={(e) => {
+                        if (e.target === e.currentTarget) {
+                            e.preventDefault();
+                            recalcFrameRef.current?.focus();
+                        }
+                    }}
+                >
                     <div
                         ref={recalcFrameRef}
                         tabIndex={-1}
@@ -3197,7 +3205,7 @@ export const SlipManager: React.FC<{
                                 onClick={handleDismissRecalcModal}
                                 className="flex-1 py-3 rounded-2xl border bg-white font-black text-xs text-slate-600 hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
                             >
-                                元の単価のまま維持（キャンセル）
+                                元の単価のまま維持
                             </button>
                             <button
                                 type="button"
@@ -3660,7 +3668,7 @@ export const SlipManager: React.FC<{
                                             <div className="flex justify-between items-center mb-6">
                                                 <h3 className="text-sm font-black flex items-center gap-2"><ShoppingCart size={18} className="text-blue-600" /> 出庫資材リスト ({cart.length})</h3>
                                                 <div className="flex flex-wrap gap-2">
-                                                    {activeMode === 'sales' && !editingSlipId && cart.some(i => !(i as any)._isReslipRow) && (
+                                                    {activeMode === 'sales' && !editingSlipId && cart.some(i => !(reslipToDeleteId && (i as any)._isReslipRow)) && (
                                                         <button onClick={handleRecalculateCartPrices} type="button" className="flex items-center gap-1.5 px-3 py-2 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-[10px] font-black hover:bg-blue-100 transition-all">
                                                             <RotateCcw size={13} /> 単価を再計算
                                                         </button>
