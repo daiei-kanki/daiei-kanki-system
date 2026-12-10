@@ -760,6 +760,8 @@ const CartItemRow = React.memo(({
     isProvEdit,
     onPreviewSourceSlips,
     liveAvailableQuantity,
+    liveCartRemainingQuantity,
+    liveBucketCartTotal,
     liveSourceSlipNos
 }: {
     item: SlipItem,
@@ -771,6 +773,8 @@ const CartItemRow = React.memo(({
     isProvEdit?: boolean,
     onPreviewSourceSlips?: (slipNos: string[]) => void,
     liveAvailableQuantity?: number,
+    liveCartRemainingQuantity?: number,
+    liveBucketCartTotal?: number,
     liveSourceSlipNos?: string[]
 }) => {
     const isReturn = activeMode === 'return';
@@ -783,13 +787,27 @@ const CartItemRow = React.memo(({
         }
     }, [item.quantity]);
 
+    const bucketLimit = liveAvailableQuantity !== undefined ? liveAvailableQuantity : (item as any).availableQuantity;
+    const bucketCartTotal = liveBucketCartTotal !== undefined ? liveBucketCartTotal : Math.abs(item.quantity || 0);
+    const remainingAfterCart = liveCartRemainingQuantity !== undefined
+        ? liveCartRemainingQuantity
+        : (typeof bucketLimit === 'number' ? bucketLimit - Math.abs(item.quantity || 0) : undefined);
+
     const historyInfo = (item as any).historyMonth ? {
         month: (item as any).historyMonth,
-        available: liveAvailableQuantity !== undefined ? liveAvailableQuantity : (item as any).availableQuantity,
+        limit: bucketLimit,
+        available: remainingAfterCart !== undefined ? remainingAfterCart : bucketLimit,
+        cartTotal: bucketCartTotal,
         sourceSlipNos: ((item as any).sourceSlipNos as string[] | undefined) || liveSourceSlipNos || []
     } : null;
 
-    const isExceeding = isReturn && historyInfo && Math.abs(item.quantity) > historyInfo.available;
+    const isExceeding = Boolean(
+        isReturn &&
+        historyInfo &&
+        (remainingAfterCart !== undefined
+            ? remainingAfterCart < 0
+            : Math.abs(item.quantity || 0) > (historyInfo.limit ?? 0))
+    );
 
     return (
         <Draggable draggableId={item.id} index={index}>
@@ -842,8 +860,10 @@ const CartItemRow = React.memo(({
                                             <span className="px-1.5 py-0.5 bg-rose-100 text-[8px] font-black text-rose-600 rounded border border-rose-200 uppercase tracking-tighter">
                                                 {historyInfo.month} 納品分
                                             </span>
-                                            <span className={`px-1.5 py-0.5 ${isExceeding ? 'bg-rose-600 text-white' : 'bg-slate-100 text-slate-400'} text-[8px] font-black rounded border border-slate-200`}>
-                                                返品可能残: {historyInfo.available}
+                                            <span className={`px-1.5 py-0.5 ${isExceeding ? 'bg-rose-600 text-white border-rose-600' : 'bg-slate-100 text-slate-500 border-slate-200'} text-[8px] font-black rounded border`}>
+                                                {isExceeding && typeof historyInfo.available === 'number' && historyInfo.available < 0
+                                                    ? `返品可能残: 0（${Math.abs(historyInfo.available)}超過）`
+                                                    : `返品可能残: ${historyInfo.available ?? 0}`}
                                             </span>
                                             {historyInfo.sourceSlipNos && historyInfo.sourceSlipNos.length > 0 && (
                                                 <>
@@ -969,9 +989,9 @@ const CartItemRow = React.memo(({
                                     />
                                 </div>
                             )}
-                            {isExceeding && (
+                            {isExceeding && historyInfo && (
                                 <div className="absolute -top-6 left-1/2 -translate-x-1/2 bg-rose-600 text-white text-[8px] px-2 py-1 rounded whitespace-nowrap shadow-lg z-50">
-                                    実績超過！可能数: {historyInfo.available}
+                                    実績超過！可能数: {historyInfo.limit ?? 0}（入力計: {historyInfo.cartTotal}）
                                 </div>
                             )}
                         </div>
@@ -1582,6 +1602,87 @@ export const SlipManager: React.FC<{
             .filter(i => i.availableQuantity > 0);
     }, [customerName, siteName, slips, editingSlipId]);
 
+    // No.122: カート行と保存済み納品枠(siteHistoryItems)の突合ロジックを UI 表示・追加ガード・保存前チェックで完全統一
+    const matchReturnHistoryBucket = useCallback((item: SlipItem, buckets: typeof siteHistoryItems) => {
+        const stripSpecial = (n: string) => (n || '').replace(/\s*※(特値|市内手配)/g, '').trim();
+        const baseName = stripSpecial(item.name);
+        const model = item.model || '';
+        const dims = item.dimensions || '';
+        const rawHistKey = typeof (item as any).historyKey === 'string'
+            ? (item as any).historyKey.replace(/__\d+$/, '')
+            : '';
+        const itemPrice = item.appliedPrice ?? 0;
+        const explicitMonth = (item as any).historyMonth;
+
+        if (explicitMonth) {
+            return (
+                buckets.find(h =>
+                    (rawHistKey && h.historyKey === rawHistKey) ||
+                    (stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.appliedPrice === itemPrice && h.historyMonth === explicitMonth)
+                ) ||
+                buckets.find(h =>
+                    stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.historyMonth === explicitMonth
+                )
+            );
+        }
+        return (
+            buckets.find(h =>
+                (rawHistKey && h.historyKey === rawHistKey) ||
+                (stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.appliedPrice === itemPrice)
+            ) ||
+            buckets.find(h =>
+                stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims
+            )
+        );
+    }, []);
+
+    const returnCartUsageByHistoryKey = useMemo(() => {
+        const map = new Map<string, { rowCount: number; qty: number }>();
+        if (activeMode !== 'return') return map;
+        cart.forEach(item => {
+            const matched = matchReturnHistoryBucket(item, siteHistoryItems);
+            const rawHistKey = typeof (item as any).historyKey === 'string'
+                ? (item as any).historyKey.replace(/__\d+$/, '')
+                : '';
+            const key = matched?.historyKey || rawHistKey;
+            if (!key) return;
+            const prev = map.get(key) || { rowCount: 0, qty: 0 };
+            prev.rowCount += 1;
+            prev.qty += Math.abs(item.quantity || 0);
+            map.set(key, prev);
+        });
+        return map;
+    }, [activeMode, cart, siteHistoryItems, matchReturnHistoryBucket]);
+
+    const getReturnBucketLiveInfo = useCallback((item: any) => {
+        if (activeMode !== 'return' || !item?.historyKey) {
+            return { inCartCount: 0, inCartQty: 0, remaining: item?.availableQuantity ?? 0, isExhausted: false };
+        }
+        const liveBucket = siteHistoryItems.find(h => h.historyKey === item.historyKey);
+        const baseAvail = liveBucket ? liveBucket.availableQuantity : (typeof item.availableQuantity === 'number' ? item.availableQuantity : 0);
+        const usage = returnCartUsageByHistoryKey.get(item.historyKey) || { rowCount: 0, qty: 0 };
+        const remaining = baseAvail - usage.qty;
+        return {
+            inCartCount: usage.rowCount,
+            inCartQty: usage.qty,
+            remaining,
+            isExhausted: remaining <= 0
+        };
+    }, [activeMode, siteHistoryItems, returnCartUsageByHistoryKey]);
+
+    useEffect(() => {
+        if (activeMode !== 'return' || selectedSuggestions.size === 0) return;
+        let changed = false;
+        const next = new Map(selectedSuggestions);
+        next.forEach((item, key) => {
+            if (item?.historyKey && getReturnBucketLiveInfo(item).isExhausted) {
+                next.delete(key);
+                changed = true;
+            }
+        });
+        if (changed) setSelectedSuggestions(next);
+    }, [activeMode, selectedSuggestions, getReturnBucketLiveInfo]);
+
     const getSuggestionKey = (i: any) => {
         return i.suggestionKey || i.historyKey || i.id;
     };
@@ -1606,6 +1707,9 @@ export const SlipManager: React.FC<{
     }, [allMatchingSuggestions, suggestionLimit, activeMode]);
 
     const handleAddFromMaster = (item: any) => {
+        if (activeMode === 'return' && item?.historyKey && getReturnBucketLiveInfo(item).isExhausted) {
+            return;
+        }
         const price = activeMode === 'return'
             ? (item.historyMonth ? (item.appliedPrice ?? item.sellingPrice ?? 0) : getAppliedPrice(item, customerName, siteName, pricingRules))
             : getAppliedPrice(item, customerName, siteName, pricingRules);
@@ -1634,6 +1738,9 @@ export const SlipManager: React.FC<{
         if (next.has(key)) {
             next.delete(key);
         } else {
+            if (activeMode === 'return' && item?.historyKey && getReturnBucketLiveInfo(item).isExhausted) {
+                return;
+            }
             next.set(key, item);
         }
         setSelectedSuggestions(next);
@@ -1641,7 +1748,17 @@ export const SlipManager: React.FC<{
 
     const handleBulkAdd = () => {
         if (selectedSuggestions.size === 0) return;
-        const itemsToAdd = Array.from(selectedSuggestions.values()).map((item: any) => {
+        const candidateValues = Array.from(selectedSuggestions.values()).filter((item: any) => {
+            if (activeMode === 'return' && item?.historyKey && getReturnBucketLiveInfo(item).isExhausted) {
+                return false;
+            }
+            return true;
+        });
+        if (candidateValues.length === 0) {
+            setSelectedSuggestions(new Map());
+            return;
+        }
+        const itemsToAdd = candidateValues.map((item: any) => {
             const price = activeMode === 'return'
                 ? (item.historyMonth ? (item.appliedPrice ?? item.sellingPrice ?? 0) : getAppliedPrice(item, customerName, siteName, pricingRules))
                 : getAppliedPrice(item, customerName, siteName, pricingRules);
@@ -2147,23 +2264,8 @@ export const SlipManager: React.FC<{
                         });
                     }
 
-                    // historyMonth が指定された候補行は、その月の納品枠のみと照合する（対象月が残0で消えた時に別月の残数へすり替わるのを防ぐ）
-                    const exactHist = explicitMonth
-                        ? (siteHistoryItems.find(h =>
-                            (rawHistKey && h.historyKey === rawHistKey) ||
-                            (stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.appliedPrice === itemPrice && h.historyMonth === explicitMonth)
-                          ) || siteHistoryItems.find(h =>
-                            stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.historyMonth === explicitMonth
-                          ))
-                        : undefined;
-
-                    const fallbackHist = !explicitMonth
-                        ? (siteHistoryItems.find(h =>
-                            stripSpecial(h.name) === baseName && (h.model || '') === model && (h.dimensions || '') === dims && h.appliedPrice === itemPrice
-                          ) || allSpecBuckets[0])
-                        : undefined;
-
-                    const matchedHist = explicitMonth ? exactHist : fallbackHist;
+                    // No.122: 表示・追加ガードと完全に同じ突合関数で対象納品枠を特定する
+                    const matchedHist = matchReturnHistoryBucket(i, siteHistoryItems);
                     const k = matchedHist
                         ? matchedHist.historyKey
                         : (rawHistKey || `${baseName}__${model}__${dims}__${itemPrice}__${explicitMonth || ''}`);
@@ -3705,26 +3807,32 @@ export const SlipManager: React.FC<{
                                                                 {itemSuggestions.map((i: any) => {
                                                                     const key = getSuggestionKey(i);
                                                                     const isSelected = selectedSuggestions.has(key);
+                                                                    const liveRet = activeMode === 'return' && i.historyMonth ? getReturnBucketLiveInfo(i) : null;
+                                                                    const isExhausted = Boolean(liveRet?.isExhausted);
+                                                                    const inCartCount = liveRet?.inCartCount || 0;
+                                                                    const inCartQty = liveRet?.inCartQty || 0;
+                                                                    const displayRemaining = liveRet ? Math.max(0, liveRet.remaining) : (i.availableQuantity ?? '-');
                                                                     return (
                                                                         <div 
                                                                             key={key} 
-                                                                            className={`group p-3.5 hover:bg-slate-50 cursor-pointer flex items-start gap-3 transition-colors ${isSelected ? 'bg-blue-50/50' : ''}`}
+                                                                            aria-disabled={isExhausted}
+                                                                            className={`group p-3.5 flex items-start gap-3 transition-colors ${isExhausted ? 'bg-slate-50/90 opacity-65 cursor-not-allowed' : `hover:bg-slate-50 cursor-pointer ${isSelected ? 'bg-blue-50/50' : ''}`}`}
                                                                         >
                                                                             <div 
-                                                                                onClick={(e) => { e.stopPropagation(); handleToggleSuggestion(i); }} 
-                                                                                className={`mt-0.5 w-6 h-6 shrink-0 rounded-md border-2 flex items-center justify-center transition-all ${isSelected ? 'bg-blue-600 border-blue-600 text-white shadow-sm' : 'border-slate-200 group-hover:border-blue-400 bg-white'}`}
+                                                                                onClick={(e) => { e.stopPropagation(); if (!isExhausted) handleToggleSuggestion(i); }} 
+                                                                                className={`mt-0.5 w-6 h-6 shrink-0 rounded-md border-2 flex items-center justify-center transition-all ${isExhausted ? 'border-slate-200 bg-slate-100 cursor-not-allowed' : isSelected ? 'bg-blue-600 border-blue-600 text-white shadow-sm' : 'border-slate-200 group-hover:border-blue-400 bg-white'}`}
                                                                             >
-                                                                                {isSelected ? <Check size={16} strokeWidth={4} /> : <div className="w-1.5 h-1.5 bg-slate-200 rounded-full group-hover:bg-blue-300"></div>}
+                                                                                {isExhausted ? <X size={12} className="text-slate-300" /> : isSelected ? <Check size={16} strokeWidth={4} /> : <div className="w-1.5 h-1.5 bg-slate-200 rounded-full group-hover:bg-blue-300"></div>}
                                                                             </div>
                                                                             <div 
-                                                                                onClick={() => handleAddFromMaster(i)} 
+                                                                                onClick={() => { if (!isExhausted) handleAddFromMaster(i); }} 
                                                                                 className="flex-grow min-w-0"
                                                                             >
                                                                                 {/* 1段目: 商品名（十分な幅を確保）と単価 */}
                                                                                 <div className="flex items-start justify-between gap-2 mb-1">
-                                                                                    <span className="font-extrabold text-sm text-slate-900 leading-snug break-words min-w-0 flex-1 group-hover:text-blue-700 transition-colors">{i.name}</span>
+                                                                                    <span className={`font-extrabold text-sm leading-snug break-words min-w-0 flex-1 transition-colors ${isExhausted ? 'text-slate-400' : 'text-slate-900 group-hover:text-blue-700'}`}>{i.name}</span>
                                                                                     <div className="flex flex-col items-end shrink-0">
-                                                                                        <span className="text-sm font-black text-blue-700 whitespace-nowrap">¥{(i.appliedPrice || 0).toLocaleString()}</span>
+                                                                                        <span className={`text-sm font-black whitespace-nowrap ${isExhausted ? 'text-slate-400' : 'text-blue-700'}`}>¥{(i.appliedPrice || 0).toLocaleString()}</span>
                                                                                         <span className="text-[9px] font-bold text-slate-400 whitespace-nowrap">標準: ¥{(i.sellingPrice || 0).toLocaleString()}</span>
                                                                                     </div>
                                                                                 </div>
@@ -3734,18 +3842,31 @@ export const SlipManager: React.FC<{
                                                                                         {i.manufacturer && <span className="mr-2 text-slate-500 bg-slate-100 px-1.5 py-0.5 text-[10px] font-black rounded">{i.manufacturer}</span>}
                                                                                         {[i.model, i.dimensions, i.size ? `(${i.size})` : ''].filter(Boolean).join(' ')}
                                                                                     </span>
-                                                                                    <span className="text-[9px] font-bold text-slate-300 group-hover:text-blue-400 transition-colors shrink-0 whitespace-nowrap">クリックで即時追加</span>
+                                                                                    {isExhausted ? (
+                                                                                        <span className="text-[9px] font-black text-rose-500 shrink-0 whitespace-nowrap">残なし（追加不可）</span>
+                                                                                    ) : inCartCount > 0 ? (
+                                                                                        <span className="text-[9px] font-bold text-amber-600 shrink-0 whitespace-nowrap">カート追加済</span>
+                                                                                    ) : (
+                                                                                        <span className="text-[9px] font-bold text-slate-300 group-hover:text-blue-400 transition-colors shrink-0 whitespace-nowrap">クリックで即時追加</span>
+                                                                                    )}
                                                                                 </div>
-                                                                                {/* 3段目（返品モード）: 納品月・残数・納品書確認ボタンを折り返し表示 */}
+                                                                                {/* 3段目（返品モード）: 納品月・リアルタイム残数・カート済表示・納品書確認ボタン */}
                                                                                 {i.historyMonth && (
                                                                                     <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                                                                                         <span className="text-[9px] bg-rose-50 text-rose-600 px-2 py-0.5 rounded font-black whitespace-nowrap">{i.historyMonth} 納品</span>
-                                                                                        <span className="text-[9px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-black whitespace-nowrap">残: {i.availableQuantity ?? '-'}</span>
+                                                                                        <span className={`text-[9px] px-2 py-0.5 rounded font-black whitespace-nowrap ${isExhausted ? 'bg-rose-100 text-rose-700' : inCartCount > 0 ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-slate-100 text-slate-600'}`}>
+                                                                                            残: {displayRemaining}
+                                                                                        </span>
+                                                                                        {inCartCount > 0 && (
+                                                                                            <span className="text-[9px] bg-amber-100 text-amber-800 border border-amber-200 px-2 py-0.5 rounded font-black whitespace-nowrap">
+                                                                                                カート済{inCartQty > 0 ? `（入力: ${inCartQty}）` : ''}
+                                                                                            </span>
+                                                                                        )}
                                                                                         {i.sourceSlipNos && i.sourceSlipNos.length > 0 && (
                                                                                             <button
                                                                                                 type="button"
                                                                                                 onClick={(e) => { e.stopPropagation(); handlePreviewSourceSlips(i.sourceSlipNos); }}
-                                                                                                className="text-[9px] bg-blue-50 hover:bg-blue-100 text-blue-600 px-2 py-0.5 rounded font-black border border-blue-200 inline-flex items-center gap-1 transition-colors max-w-full"
+                                                                                                className="text-[9px] bg-blue-50 hover:bg-blue-100 text-blue-600 px-2 py-0.5 rounded font-black border border-blue-200 inline-flex items-center gap-1 transition-colors max-w-full cursor-pointer"
                                                                                                 title={`元伝票 (${i.sourceSlipNos.join(', ')}) をプレビュー確認`}
                                                                                             >
                                                                                                 <FileText size={10} className="shrink-0" />
@@ -3816,26 +3937,17 @@ export const SlipManager: React.FC<{
                                                             >
                                                                 {cart.map((item, idx) => {
                                                                     let liveAvail: number | undefined = undefined;
+                                                                    let liveCartRemaining: number | undefined = undefined;
+                                                                    let liveBucketCartTotal: number | undefined = undefined;
                                                                     let liveSourceNos: string[] | undefined = undefined;
                                                                     if (activeMode === 'return' && ((item as any).historyMonth || (item as any).historyKey)) {
-                                                                        const stripSpecial = (n: string) => (n || '').replace(/\s*※(特値|市内手配)/g, '').trim();
-                                                                        const baseName = stripSpecial(item.name);
                                                                         const rawHistKey = typeof (item as any).historyKey === 'string' ? (item as any).historyKey.replace(/__\d+$/, '') : '';
-                                                                        const itemPrice = item.appliedPrice ?? 0;
-                                                                        const explicitMonth = (item as any).historyMonth;
-                                                                        // historyMonth がある行は必ず同一月の納品枠のみを参照し、その月の残が0になった場合は別月の残を借りず 0 とする
-                                                                        const matched = explicitMonth
-                                                                            ? (siteHistoryItems.find(h =>
-                                                                                (rawHistKey && h.historyKey === rawHistKey) ||
-                                                                                (stripSpecial(h.name) === baseName && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || '') && h.appliedPrice === itemPrice && h.historyMonth === explicitMonth)
-                                                                              ) || siteHistoryItems.find(h =>
-                                                                                stripSpecial(h.name) === baseName && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || '') && h.historyMonth === explicitMonth
-                                                                              ))
-                                                                            : siteHistoryItems.find(h =>
-                                                                                (rawHistKey && h.historyKey === rawHistKey) ||
-                                                                                (stripSpecial(h.name) === baseName && (h.model || '') === (item.model || '') && (h.dimensions || '') === (item.dimensions || ''))
-                                                                              );
+                                                                        const matched = matchReturnHistoryBucket(item, siteHistoryItems);
+                                                                        const bucketKey = matched?.historyKey || rawHistKey;
+                                                                        const usage = bucketKey ? returnCartUsageByHistoryKey.get(bucketKey) : undefined;
                                                                         liveAvail = matched ? matched.availableQuantity : 0;
+                                                                        liveBucketCartTotal = usage ? usage.qty : Math.abs(item.quantity || 0);
+                                                                        liveCartRemaining = liveAvail - liveBucketCartTotal;
                                                                         liveSourceNos = matched?.sourceSlipNos;
                                                                     }
                                                                     return (
@@ -3850,6 +3962,8 @@ export const SlipManager: React.FC<{
                                                                             isProvEdit={editingSlipId ? archivedSlips.find(s => s.id === editingSlipId)?.type === 'provisional' : false}
                                                                             onPreviewSourceSlips={handlePreviewSourceSlips}
                                                                             liveAvailableQuantity={liveAvail}
+                                                                            liveCartRemainingQuantity={liveCartRemaining}
+                                                                            liveBucketCartTotal={liveBucketCartTotal}
                                                                             liveSourceSlipNos={liveSourceNos}
                                                                         />
                                                                     );
