@@ -3701,18 +3701,18 @@ export const SlipManager: React.FC<{
                                                                 </span>
                                                                 {selectedSuggestions.size > 0 && <span className="text-blue-600">{selectedSuggestions.size}件 選択中</span>}
                                                             </div>
-                                                            <div className="flex-grow overflow-y-auto divide-y divide-slate-100">
+                                                            <div className="flex-grow overflow-y-auto overflow-x-hidden divide-y divide-slate-100">
                                                                 {itemSuggestions.map((i: any) => {
                                                                     const key = getSuggestionKey(i);
                                                                     const isSelected = selectedSuggestions.has(key);
                                                                     return (
                                                                         <div 
                                                                             key={key} 
-                                                                            className={`group p-4 hover:bg-slate-50 cursor-pointer flex items-center gap-3 transition-colors ${isSelected ? 'bg-blue-50/50' : ''}`}
+                                                                            className={`group p-3.5 hover:bg-slate-50 cursor-pointer flex items-start gap-3 transition-colors ${isSelected ? 'bg-blue-50/50' : ''}`}
                                                                         >
                                                                             <div 
                                                                                 onClick={(e) => { e.stopPropagation(); handleToggleSuggestion(i); }} 
-                                                                                className={`w-6 h-6 rounded-md border-2 flex items-center justify-center transition-all ${isSelected ? 'bg-blue-600 border-blue-600 text-white shadow-sm' : 'border-slate-200 group-hover:border-blue-400 bg-white'}`}
+                                                                                className={`mt-0.5 w-6 h-6 shrink-0 rounded-md border-2 flex items-center justify-center transition-all ${isSelected ? 'bg-blue-600 border-blue-600 text-white shadow-sm' : 'border-slate-200 group-hover:border-blue-400 bg-white'}`}
                                                                             >
                                                                                 {isSelected ? <Check size={16} strokeWidth={4} /> : <div className="w-1.5 h-1.5 bg-slate-200 rounded-full group-hover:bg-blue-300"></div>}
                                                                             </div>
@@ -3720,39 +3720,40 @@ export const SlipManager: React.FC<{
                                                                                 onClick={() => handleAddFromMaster(i)} 
                                                                                 className="flex-grow min-w-0"
                                                                             >
-                                                                                <div className="flex justify-between items-center mb-0.5">
-                                                                                    <span className="font-extrabold text-sm truncate group-hover:text-blue-700 transition-colors">{i.name}</span>
-                                                                                    <div className="flex items-center gap-2 shrink-0">
-                                                                                        {i.historyMonth && (
-                                                                                            <div className="flex items-center gap-1">
-                                                                                                <span className="text-[9px] bg-rose-50 text-rose-600 px-2 py-0.5 rounded font-black">{i.historyMonth} 納品</span>
-                                                                                                <span className="text-[9px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded font-black">残: {i.availableQuantity ?? '-'}</span>
-                                                                                                {i.sourceSlipNos && i.sourceSlipNos.length > 0 && (
-                                                                                                    <button
-                                                                                                        type="button"
-                                                                                                        onClick={(e) => { e.stopPropagation(); handlePreviewSourceSlips(i.sourceSlipNos); }}
-                                                                                                        className="text-[9px] bg-blue-50 hover:bg-blue-100 text-blue-600 px-2 py-0.5 rounded font-black border border-blue-200 flex items-center gap-1 transition-colors"
-                                                                                                        title={`元伝票 (${i.sourceSlipNos.join(', ')}) をプレビュー確認`}
-                                                                                                    >
-                                                                                                        <FileText size={10} />
-                                                                                                        納品書確認 ({i.sourceSlipNos[0]}{i.sourceSlipNos.length > 1 ? ` 他${i.sourceSlipNos.length - 1}` : ''})
-                                                                                                    </button>
-                                                                                                )}
-                                                                                            </div>
-                                                                                        )}
-                                                                                        <div className="flex flex-col items-end">
-                                                                                            <span className="text-sm font-black text-blue-700">¥{(i.appliedPrice || 0).toLocaleString()}</span>
-                                                                                            <span className="text-[9px] font-bold text-slate-400">標準: ¥{(i.sellingPrice || 0).toLocaleString()}</span>
-                                                                                        </div>
+                                                                                {/* 1段目: 商品名（十分な幅を確保）と単価 */}
+                                                                                <div className="flex items-start justify-between gap-2 mb-1">
+                                                                                    <span className="font-extrabold text-sm text-slate-900 leading-snug break-words min-w-0 flex-1 group-hover:text-blue-700 transition-colors">{i.name}</span>
+                                                                                    <div className="flex flex-col items-end shrink-0">
+                                                                                        <span className="text-sm font-black text-blue-700 whitespace-nowrap">¥{(i.appliedPrice || 0).toLocaleString()}</span>
+                                                                                        <span className="text-[9px] font-bold text-slate-400 whitespace-nowrap">標準: ¥{(i.sellingPrice || 0).toLocaleString()}</span>
                                                                                     </div>
                                                                                 </div>
-                                                                                <div className="flex justify-between items-center">
-                                                                                    <span className="text-xs text-slate-700 font-mono font-bold truncate tracking-tight">
+                                                                                {/* 2段目: メーカー・型式・寸法 と操作案内 */}
+                                                                                <div className="flex items-center justify-between gap-2">
+                                                                                    <span className="text-xs text-slate-700 font-mono font-bold truncate min-w-0 tracking-tight">
                                                                                         {i.manufacturer && <span className="mr-2 text-slate-500 bg-slate-100 px-1.5 py-0.5 text-[10px] font-black rounded">{i.manufacturer}</span>}
                                                                                         {[i.model, i.dimensions, i.size ? `(${i.size})` : ''].filter(Boolean).join(' ')}
                                                                                     </span>
-                                                                                    <span className="text-[9px] font-bold text-slate-300 group-hover:text-blue-400 transition-colors">クリックで即時追加</span>
+                                                                                    <span className="text-[9px] font-bold text-slate-300 group-hover:text-blue-400 transition-colors shrink-0 whitespace-nowrap">クリックで即時追加</span>
                                                                                 </div>
+                                                                                {/* 3段目（返品モード）: 納品月・残数・納品書確認ボタンを折り返し表示 */}
+                                                                                {i.historyMonth && (
+                                                                                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                                                                                        <span className="text-[9px] bg-rose-50 text-rose-600 px-2 py-0.5 rounded font-black whitespace-nowrap">{i.historyMonth} 納品</span>
+                                                                                        <span className="text-[9px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-black whitespace-nowrap">残: {i.availableQuantity ?? '-'}</span>
+                                                                                        {i.sourceSlipNos && i.sourceSlipNos.length > 0 && (
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                onClick={(e) => { e.stopPropagation(); handlePreviewSourceSlips(i.sourceSlipNos); }}
+                                                                                                className="text-[9px] bg-blue-50 hover:bg-blue-100 text-blue-600 px-2 py-0.5 rounded font-black border border-blue-200 inline-flex items-center gap-1 transition-colors max-w-full"
+                                                                                                title={`元伝票 (${i.sourceSlipNos.join(', ')}) をプレビュー確認`}
+                                                                                            >
+                                                                                                <FileText size={10} className="shrink-0" />
+                                                                                                <span className="truncate">納品書確認 ({i.sourceSlipNos[0]}{i.sourceSlipNos.length > 1 ? ` 他${i.sourceSlipNos.length - 1}` : ''})</span>
+                                                                                            </button>
+                                                                                        )}
+                                                                                    </div>
+                                                                                )}
                                                                             </div>
                                                                         </div>
                                                                     );
