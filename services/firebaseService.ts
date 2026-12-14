@@ -59,7 +59,8 @@ const subscribe = <T extends { id: string }>(collectionName: string, callback: (
 export const subscribeToMaterials = (cb: (m: Material[]) => void): Unsubscribe => subscribe<Material>(COLLECTIONS.MATERIALS, cb);
 export const subscribeToCustomers = (cb: (c: Customer[]) => void): Unsubscribe => subscribe<Customer>(COLLECTIONS.CUSTOMERS, cb);
 export const subscribeToPricingRules = (cb: (r: PricingRule[]) => void): Unsubscribe => subscribe<PricingRule>(COLLECTIONS.RULES, cb);
-export const subscribeToSlips = (cb: (s: Slip[]) => void): Unsubscribe => subscribe<Slip>(COLLECTIONS.SLIPS, cb);
+export const subscribeToSlips = (cb: (s: Slip[]) => void): Unsubscribe =>
+    subscribe<Slip>(COLLECTIONS.SLIPS, (all) => cb(all.filter(s => s.type !== 'invoice_snapshot')));
 export const subscribeToEstimates = (cb: (e: Estimate[]) => void): Unsubscribe => subscribe<Estimate>(COLLECTIONS.ESTIMATES, cb);
 export const subscribeToPurchaseOrders = (cb: (po: PurchaseOrder[]) => void): Unsubscribe => subscribe<PurchaseOrder>(COLLECTIONS.PURCHASE_ORDERS, cb);
 export const subscribeToSettings = (cb: (s: AppSettings | null) => void): Unsubscribe => {
@@ -539,6 +540,239 @@ export const updateSlip = async (id: string, data: Partial<Slip>) => {
     await updateDoc(docRef, { ...sanitizedData, updatedAt: Date.now() });
 };
 export const deleteSlip = (id: string) => deleteDoc(doc(db, COLLECTIONS.SLIPS, id));
+
+/**
+ * 請求書表紙に保存済み控え（新形式の分割チャンク、または旧形式の表紙内 snapshotPages）が存在するか判定する（No.123）
+ */
+export const hasInvoiceSnapshot = (cover?: Slip | null): boolean => {
+    if (!cover) return false;
+    const hasChunks = Array.isArray(cover.snapshotChunkIds) && cover.snapshotChunkIds.length > 0;
+    const hasLegacyPages = Array.isArray(cover.snapshotPages) && cover.snapshotPages.length > 0;
+    return hasChunks || hasLegacyPages;
+};
+
+const utf8ByteLength = (str: string): number => {
+    if (typeof TextEncoder !== 'undefined') {
+        return new TextEncoder().encode(str).length;
+    }
+    return unescape(encodeURIComponent(str)).length;
+};
+
+/**
+ * 請求書控えページ配列を Firestore 1MiB 上限に余裕を持って収まるチャンク配列へ分割する（No.123）
+ * - 1チャンクあたり UTF-8 JSON で上限 200KB・最大 25 ページに抑え、Firestore 上でも ~250KB 以下（上限の約1/4）に保つ
+ */
+export const splitSnapshotPagesIntoChunks = (
+    pages: Slip[],
+    maxChunkBytes = 200 * 1024,
+    maxPagesPerChunk = 25
+): Slip[][] => {
+    const chunks: Slip[][] = [];
+    let currentChunk: Slip[] = [];
+    let currentBytes = 0;
+
+    for (const rawPage of pages) {
+        const { snapshotPages: _nested, ...pageWithoutNested } = (rawPage || {}) as any;
+        const cleanPage = JSON.parse(JSON.stringify(pageWithoutNested)) as Slip;
+        const pageBytes = utf8ByteLength(JSON.stringify(cleanPage));
+
+        if (
+            currentChunk.length > 0 &&
+            (currentBytes + pageBytes > maxChunkBytes || currentChunk.length >= maxPagesPerChunk)
+        ) {
+            chunks.push(currentChunk);
+            currentChunk = [];
+            currentBytes = 0;
+        }
+        currentChunk.push(cleanPage);
+        currentBytes += pageBytes;
+    }
+
+    if (currentChunk.length > 0) {
+        chunks.push(currentChunk);
+    }
+    return chunks;
+};
+
+/**
+ * 一括請求書／現場別請求書の表紙と控えページを分割保存する（No.123）
+ * 1. 控えページを複数チャンク文書（type='invoice_snapshot'）へ先に保存
+ * 2. 全チャンク保存完了後、軽量な表紙文書（snapshotPages を含まず deleteField() で旧巨大フィールドも除去）を保存
+ * 3. 再発行でチャンク数が減った場合の余剰旧チャンクを後片付け削除
+ */
+export const saveInvoiceCoverWithSnapshot = async (params: {
+    coverId: string;
+    coverData: Partial<Slip>;
+    snapshotPages: Slip[];
+    snapshotSavedAt: number;
+    previousChunkIds?: string[];
+}): Promise<{
+    coverId: string;
+    snapshotChunkIds: string[];
+    snapshotPageCount: number;
+    snapshotSavedAt: number;
+}> => {
+    const { coverId, coverData, snapshotPages, snapshotSavedAt, previousChunkIds = [] } = params;
+    const now = Date.now();
+    const chunks = splitSnapshotPagesIntoChunks(snapshotPages);
+    const chunkIds = chunks.map((_, idx) => `${coverId}__snap_${String(idx).padStart(4, '0')}`);
+
+    // 1. チャンク文書を先にバッチ保存（1バッチ最大8チャンク≒2MB以下で Firestore の10MiB制限を余裕で回避）
+    const MAX_CHUNKS_PER_BATCH = 8;
+    for (let i = 0; i < chunks.length; i += MAX_CHUNKS_PER_BATCH) {
+        const batch = writeBatch(db);
+        const sliceEnd = Math.min(i + MAX_CHUNKS_PER_BATCH, chunks.length);
+        for (let idx = i; idx < sliceEnd; idx++) {
+            const chunkId = chunkIds[idx];
+            const chunkPayload = sanitizeData({
+                type: 'invoice_snapshot',
+                snapshotCoverId: coverId,
+                snapshotChunkIndex: idx,
+                snapshotChunkTotal: chunks.length,
+                snapshotSavedAt,
+                snapshotPages: chunks[idx],
+                customerName: coverData.customerName || '',
+                ...(coverData.customerId ? { customerId: coverData.customerId } : {}),
+                constructionName: coverData.constructionName || '',
+                slipNumber: coverData.slipNumber || '',
+                date: coverData.date || '',
+                items: [],
+                totalAmount: 0,
+                taxAmount: 0,
+                grandTotal: 0,
+                deliveryTime: 'none',
+                deliveryDestination: 'none',
+                isClosed: true,
+                createdAt: snapshotSavedAt
+            });
+            batch.set(doc(db, COLLECTIONS.SLIPS, chunkId), { ...chunkPayload, updatedAt: now });
+        }
+        await batch.commit();
+    }
+
+    // 2. 全チャンク保存成功後に軽量な表紙文書を保存（旧形式の表紙内 snapshotPages も deleteField() で除去）
+    const { snapshotPages: _dropLegacy, id: _dropId, ...coverWithoutSnapshots } = coverData as any;
+    const sanitizedCover = sanitizeData(coverWithoutSnapshots);
+    await setDoc(
+        doc(db, COLLECTIONS.SLIPS, coverId),
+        {
+            ...sanitizedCover,
+            snapshotVersion: 2,
+            snapshotChunkIds: chunkIds,
+            snapshotPageCount: snapshotPages.length,
+            snapshotSavedAt,
+            snapshotPages: deleteField(),
+            updatedAt: now
+        },
+        { merge: true }
+    );
+
+    // 3. 再発行で不要になった余剰旧チャンクを後片付け削除（本体保存済みのため失敗時はログのみ）
+    try {
+        const newChunkIdSet = new Set(chunkIds);
+        const staleIdSet = new Set<string>();
+        previousChunkIds.forEach(oldId => {
+            if (oldId && !newChunkIdSet.has(oldId)) staleIdSet.add(oldId);
+        });
+        const existingChunksSnap = await getDocs(
+            query(collection(db, COLLECTIONS.SLIPS), where('snapshotCoverId', '==', coverId))
+        );
+        existingChunksSnap.docs.forEach(d => {
+            if (!newChunkIdSet.has(d.id)) staleIdSet.add(d.id);
+        });
+        const staleIds = Array.from(staleIdSet);
+        const DELETE_BATCH_SIZE = 400;
+        for (let i = 0; i < staleIds.length; i += DELETE_BATCH_SIZE) {
+            const batch = writeBatch(db);
+            staleIds.slice(i, i + DELETE_BATCH_SIZE).forEach(staleId => {
+                batch.delete(doc(db, COLLECTIONS.SLIPS, staleId));
+            });
+            await batch.commit();
+        }
+    } catch (cleanupErr) {
+        console.warn('Stale snapshot chunk cleanup failed (non-fatal):', cleanupErr);
+    }
+
+    return {
+        coverId,
+        snapshotChunkIds: chunkIds,
+        snapshotPageCount: snapshotPages.length,
+        snapshotSavedAt
+    };
+};
+
+/**
+ * 保存済みの請求書控えページをページ順に読み込む（No.123）
+ * - 新形式（snapshotChunkIds）の分割チャンクを優先して読み込み、旧形式（表紙内 snapshotPages）も互換読み取りする
+ */
+export const loadInvoiceSnapshotPages = async (cover: Slip): Promise<Slip[]> => {
+    if (Array.isArray(cover.snapshotChunkIds) && cover.snapshotChunkIds.length > 0) {
+        const snaps = await Promise.all(
+            cover.snapshotChunkIds.map(chunkId => getDoc(doc(db, COLLECTIONS.SLIPS, chunkId)))
+        );
+        const pages: Slip[] = [];
+        for (let i = 0; i < snaps.length; i++) {
+            const snap = snaps[i];
+            if (!snap.exists()) {
+                throw new Error(`控えデータの一部（チャンク ${i + 1}/${snaps.length}）が見つかりません。請求書を再作成して保存し直してください。`);
+            }
+            const data = snap.data() as Slip;
+            if (Array.isArray(data.snapshotPages)) {
+                pages.push(...data.snapshotPages);
+            }
+        }
+        return pages;
+    }
+
+    if (Array.isArray(cover.snapshotPages) && cover.snapshotPages.length > 0) {
+        return cover.snapshotPages;
+    }
+
+    return [];
+};
+
+/**
+ * 請求書表紙の金額項目（前回御請求額・御入金額・繰越・合計等）のみを更新する（No.123）
+ * - snapshotPages を一切書き直さないため高速かつ 1MiB 上限超過を防ぐ
+ */
+export const updateInvoiceCoverFields = async (
+    coverId: string,
+    updates: Partial<Slip>,
+    fallbackCover?: Partial<Slip>
+) => {
+    const { snapshotPages: _sp, id: _id, ...safeUpdates } = updates as any;
+    const cleanUpdates = removeUndefined(safeUpdates);
+    const docRef = doc(db, COLLECTIONS.SLIPS, coverId);
+    try {
+        await updateDoc(docRef, { ...cleanUpdates, updatedAt: Date.now() });
+    } catch (err: any) {
+        if (err?.code === 'not-found' && fallbackCover) {
+            const { snapshotPages: _fsp, id: _fid, ...safeFallback } = fallbackCover as any;
+            const sanitized = sanitizeData({ ...safeFallback, ...cleanUpdates });
+            await setDoc(docRef, { ...sanitized, updatedAt: Date.now() }, { merge: true });
+            return;
+        }
+        throw err;
+    }
+};
+
+/**
+ * 請求書表紙と紐づく分割控えチャンクをまとめて削除する（重複cover統合時の後片付け用）
+ */
+export const deleteInvoiceCoverWithSnapshots = async (coverId: string) => {
+    const chunkSnap = await getDocs(
+        query(collection(db, COLLECTIONS.SLIPS), where('snapshotCoverId', '==', coverId))
+    );
+    const idsToDelete = [coverId, ...chunkSnap.docs.map(d => d.id)];
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < idsToDelete.length; i += BATCH_SIZE) {
+        const batch = writeBatch(db);
+        idsToDelete.slice(i, i + BATCH_SIZE).forEach(id => {
+            batch.delete(doc(db, COLLECTIONS.SLIPS, id));
+        });
+        await batch.commit();
+    }
+};
 
 /**
  * 出庫実数確定を1つのトランザクションで原子的に実行する（No.77）

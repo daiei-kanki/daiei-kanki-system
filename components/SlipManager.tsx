@@ -1194,6 +1194,8 @@ export const SlipManager: React.FC<{
     const lastCoverLocalEditRef = useRef<number>(0);
     const latestCoverInputRef = useRef<Record<string, { prev?: number; pay?: number }>>({});
     const [coverSyncTick, setCoverSyncTick] = useState(0);
+    const [isInvoiceSnapshotBusy, setIsInvoiceSnapshotBusy] = useState(false);
+    const [previewSaveError, setPreviewSaveError] = useState<string | null>(null);
     const [isAnalyzingReturn, setIsAnalyzingReturn] = useState(false);
     const [returnAmbiguityResults, setReturnAmbiguityResults] = useState<any[]>([]);
     const [selectedSuggestions, setSelectedSuggestions] = useState<Map<string, any>>(new Map());
@@ -2622,6 +2624,7 @@ export const SlipManager: React.FC<{
     };
 
     const handleInvoiceIssuance = async (cName: string, targetSite: string | null, _passedSlips: Slip[]) => {
+        if (isInvoiceSnapshotBusy) return;
         const matchedCustomer = findCustomerByName(cName);
         const closingDay = matchedCustomer?.closingDay || 99;
         const { start, end, invoiceDate: calculatedInvoiceDate } = getBillingPeriod(targetMonth, closingDay);
@@ -2716,6 +2719,7 @@ export const SlipManager: React.FC<{
         const siteEntries = Array.from(siteTotals.entries());
         const totalNet = siteEntries.reduce((acc, e) => acc + e[1], 0);
         const totalTax = Math.round(totalNet * 0.1);
+        let existingGlobalCover: Slip | undefined;
 
         if (!targetSite) {
             const invSlipNumber = `INV-${targetMonth.replace('-', '')}`;
@@ -2729,12 +2733,13 @@ export const SlipManager: React.FC<{
                 s.slipNumber === invSlipNumber
             );
             const existingCover = matchingCovers.find(s => s.id === deterministicCoverId) || matchingCovers[0];
+            existingGlobalCover = existingCover;
 
             // 万一過去の重複cover伝票が存在する場合は1枚に統合して余剰分を削除
             if (matchingCovers.length > 1 && existingCover?.id) {
                 matchingCovers.forEach(mc => {
                     if (mc.id && mc.id !== existingCover.id) {
-                        storage.deleteSlip(mc.id).catch(console.error);
+                        storage.deleteInvoiceCoverWithSnapshots(mc.id).catch(console.error);
                     }
                 });
             }
@@ -2907,39 +2912,108 @@ export const SlipManager: React.FC<{
             }
         });
 
-        // 発行時点の請求書一式（現場別計算書・納品明細書・請求明細書）を「発行済請求書控え」として固定保存
+        // 発行時点の請求書一式（現場別計算書・納品明細書・請求明細書）を「発行済請求書控え」として分割固定保存（No.123）
+        // 表紙本体には控えページを入れず、1MiB制限を超えない分割チャンクへ保存完了してから印刷プレビューを開く
         if (allDocs.length > 0) {
             const snapshotSavedAt = Date.now();
             const snapshotPages = allDocs.slice(1).map(d => JSON.parse(JSON.stringify(d)) as Slip);
             const safeCustKey = matchedCustomer?.id || encodeURIComponent(cName).replace(/[%\/.#$[\]]/g, '_');
 
-            if (!targetSite) {
-                const coverDoc = allDocs[0];
-                const coverDocId = coverDoc.id || `cover_${safeCustKey}_INV-${targetMonth.replace('-', '')}`;
-                const fullCoverData = cleanForFirestore({
-                    ...coverDoc,
-                    ...(matchedCustomer?.id ? { customerId: matchedCustomer.id } : {}),
-                    snapshotPages,
-                    snapshotSavedAt
-                });
-                storage.setSlipWithId(coverDocId, fullCoverData).catch(console.error);
-                allDocs[0] = { ...coverDoc, id: coverDocId, snapshotPages, snapshotSavedAt };
-            } else {
-                const siteCoverDoc = allDocs[0];
-                const safeSiteKey = encodeURIComponent(formatSiteName(siteCoverDoc.constructionName)).replace(/[%\/.#$[\]]/g, '_');
-                const siteCoverDocId = `cover_site_${safeCustKey}_${targetMonth.replace('-', '')}_${safeSiteKey}`;
-                const fullSiteCoverData = cleanForFirestore({
-                    ...siteCoverDoc,
-                    ...(matchedCustomer?.id ? { customerId: matchedCustomer.id } : {}),
-                    snapshotPages,
-                    snapshotSavedAt
-                });
-                storage.setSlipWithId(siteCoverDocId, fullSiteCoverData).catch(console.error);
-                allDocs[0] = { ...siteCoverDoc, id: siteCoverDocId, snapshotPages, snapshotSavedAt };
+            setIsInvoiceSnapshotBusy(true);
+            try {
+                if (!targetSite) {
+                    const { snapshotPages: _drop, ...lightCoverDoc } = allDocs[0] as any;
+                    const coverDocId = lightCoverDoc.id || `cover_${safeCustKey}_INV-${targetMonth.replace('-', '')}`;
+                    const lightCoverData = cleanForFirestore({
+                        ...lightCoverDoc,
+                        ...(matchedCustomer?.id ? { customerId: matchedCustomer.id } : {})
+                    });
+                    const savedMeta = await storage.saveInvoiceCoverWithSnapshot({
+                        coverId: coverDocId,
+                        coverData: lightCoverData,
+                        snapshotPages,
+                        snapshotSavedAt,
+                        previousChunkIds: existingGlobalCover?.snapshotChunkIds
+                    });
+                    allDocs[0] = {
+                        ...lightCoverDoc,
+                        id: coverDocId,
+                        snapshotVersion: 2,
+                        snapshotChunkIds: savedMeta.snapshotChunkIds,
+                        snapshotPageCount: savedMeta.snapshotPageCount,
+                        snapshotSavedAt
+                    };
+                } else {
+                    const { snapshotPages: _drop, ...lightSiteCoverDoc } = allDocs[0] as any;
+                    const formattedSite = formatSiteName(lightSiteCoverDoc.constructionName);
+                    const safeSiteKey = encodeURIComponent(formattedSite).replace(/[%\/.#$[\]]/g, '_');
+                    const existingSiteCover = slips.find(s =>
+                        s.type === 'cover' &&
+                        isSlipMatchingCustomer(s, cName, matchedCustomer) &&
+                        s.constructionName === formattedSite &&
+                        s.slipNumber?.startsWith(`DET-${targetMonth.replace('-', '')}-`)
+                    );
+                    const siteCoverDocId = existingSiteCover?.id || `cover_site_${safeCustKey}_${targetMonth.replace('-', '')}_${safeSiteKey}`;
+                    const lightSiteCoverData = cleanForFirestore({
+                        ...lightSiteCoverDoc,
+                        ...(matchedCustomer?.id ? { customerId: matchedCustomer.id } : {})
+                    });
+                    const savedMeta = await storage.saveInvoiceCoverWithSnapshot({
+                        coverId: siteCoverDocId,
+                        coverData: lightSiteCoverData,
+                        snapshotPages,
+                        snapshotSavedAt,
+                        previousChunkIds: existingSiteCover?.snapshotChunkIds
+                    });
+                    allDocs[0] = {
+                        ...lightSiteCoverDoc,
+                        id: siteCoverDocId,
+                        snapshotVersion: 2,
+                        snapshotChunkIds: savedMeta.snapshotChunkIds,
+                        snapshotPageCount: savedMeta.snapshotPageCount,
+                        snapshotSavedAt
+                    };
+                }
+            } catch (err: any) {
+                console.error('Failed to save invoice cover and snapshot:', err);
+                alert(
+                    `請求書の表紙・発行済控えの保存に失敗しました。\n` +
+                    `通信状態を確認して、もう一度お試しください。\n\n` +
+                    `詳細: ${err?.message || String(err)}`
+                );
+                return;
+            } finally {
+                setIsInvoiceSnapshotBusy(false);
             }
         }
 
+        setPreviewSaveError(null);
         setPrintingSlips(allDocs);
+    };
+
+    const handleOpenSavedSnapshot = async (savedCover: Slip) => {
+        if (isInvoiceSnapshotBusy) return;
+        setIsInvoiceSnapshotBusy(true);
+        try {
+            const loadedPages = await storage.loadInvoiceSnapshotPages(savedCover);
+            if (loadedPages.length === 0) {
+                alert('保存済みの請求書控えページが見つかりませんでした。請求書を再作成して保存し直してください。');
+                return;
+            }
+            const { snapshotPages: _legacyPages, ...cleanCover } = savedCover as any;
+            const pagesWithIds = loadedPages.map((sp, sIdx) => ({
+                ...sp,
+                id: sp.id || `${sp.type === 'cover' ? 'site-cover' : sp.type}-${sp.slipNumber || sIdx}-${sIdx}`
+            }));
+            setForceDisplayPrice(false);
+            setPreviewSaveError(null);
+            setPrintingSlips([cleanCover as Slip, ...pagesWithIds]);
+        } catch (err: any) {
+            console.error('Failed to load invoice snapshot:', err);
+            alert(`発行済控えの読み込みに失敗しました。\n\n詳細: ${err?.message || String(err)}`);
+        } finally {
+            setIsInvoiceSnapshotBusy(false);
+        }
     };
 
     const handleExportInvoiceSnapshotFile = useCallback(() => {
@@ -3463,7 +3537,7 @@ export const SlipManager: React.FC<{
                     <div className="print-preview-screen fixed inset-0 z-[300] bg-slate-900 overflow-auto flex flex-col items-center">
                         <div className="w-full sticky top-0 z-[120] bg-slate-800/90 p-4 flex justify-between items-center shadow-xl">
                             <div className="flex items-center gap-6">
-                                <button onClick={() => { setForceDisplayPrice(false); setPrintingSlips([]); }} className="bg-white/10 text-white px-4 py-2 rounded-lg font-bold hover:bg-white/20 transition-colors">閉じる</button>
+                                <button onClick={() => { setForceDisplayPrice(false); setPreviewSaveError(null); setPrintingSlips([]); }} className="bg-white/10 text-white px-4 py-2 rounded-lg font-bold hover:bg-white/20 transition-colors">閉じる</button>
                             </div>
                             <div className="flex items-center gap-4">
                                 {printingSlips.some(s => s.type === 'provisional' || s.type === 'reslip' || s.type === 'outbound') && (
@@ -3485,6 +3559,20 @@ export const SlipManager: React.FC<{
                                 <button onClick={() => window.print()} className="bg-emerald-600 text-white px-8 py-2.5 rounded-lg font-bold flex items-center gap-2 shadow-lg active:scale-95 transition-all"><Printer size={18} /> 印刷を開始</button>
                             </div>
                         </div>
+                        {previewSaveError && (
+                            <div className="w-full sticky top-[72px] z-[119] bg-rose-600 text-white px-6 py-3 flex items-center justify-between gap-4 shadow-lg">
+                                <div className="flex items-center gap-2 text-xs font-bold">
+                                    <AlertTriangle size={16} className="shrink-0" />
+                                    <span>{previewSaveError}</span>
+                                </div>
+                                <button
+                                    onClick={() => setPreviewSaveError(null)}
+                                    className="text-white/80 hover:text-white text-xs font-black px-2 py-1 rounded bg-white/10 shrink-0"
+                                >
+                                    閉じる
+                                </button>
+                            </div>
+                        )}
                         <div className="flex-grow w-full overflow-auto bg-slate-900 relative">
                             <div className="flex flex-col items-center py-8 origin-top min-h-full" style={{ minWidth: `calc(210mm * ${previewScale} + 64px)` }}>
                                 <div className="flex flex-col items-center gap-8 origin-top" style={{ transform: `scale(${previewScale})` }}>
@@ -3596,16 +3684,25 @@ export const SlipManager: React.FC<{
                                                                 carriedForwardAmount: cf,
                                                                 grandTotal: cf + sales + tax
                                                             };
-                                                            const { coverPageNum: _cp, coverTotalPages: _ct, _isImportedSnapshot: _imp, ...cleanBaseCover } = baseCover as any;
-                                                            storage.setSlipWithId(baseId, {
-                                                                ...cleanBaseCover,
-                                                                id: baseId,
-                                                                ...dbUpdates,
-                                                                ...(baseCover.snapshotPages ? { snapshotPages: baseCover.snapshotPages } : {}),
-                                                                ...(baseCover.snapshotSavedAt ? { snapshotSavedAt: baseCover.snapshotSavedAt } : {})
-                                                            }).catch(console.error);
+                                                            const { coverPageNum: _cp, coverTotalPages: _ct, _isImportedSnapshot: _imp, snapshotPages: _sp, ...cleanBaseCover } = baseCover as any;
+                                                            try {
+                                                                await storage.updateInvoiceCoverFields(baseId, dbUpdates, {
+                                                                    ...cleanBaseCover,
+                                                                    id: baseId
+                                                                });
+                                                                setPreviewSaveError(null);
+                                                            } catch (err: any) {
+                                                                console.error('Failed to save invoice cover update:', err);
+                                                                setPreviewSaveError(`請求書表紙の保存に失敗しました（通信状態や権限を確認してください）: ${err?.message || String(err)}`);
+                                                            }
                                                         } else {
-                                                            storage.updateSlip(baseId, dbUpdates).catch(console.error);
+                                                            try {
+                                                                await storage.updateSlip(baseId, dbUpdates);
+                                                                setPreviewSaveError(null);
+                                                            } catch (err: any) {
+                                                                console.error('Failed to save slip update:', err);
+                                                                setPreviewSaveError(`伝票の保存に失敗しました: ${err?.message || String(err)}`);
+                                                            }
                                                         }
                                                     }
                                                 }}
@@ -4062,8 +4159,7 @@ export const SlipManager: React.FC<{
                                                         isSlipMatchingCustomer(s, c, matchedCustObj) &&
                                                         s.constructionName === '全現場一括集計' &&
                                                         s.slipNumber === invSlipNo &&
-                                                        Array.isArray(s.snapshotPages) &&
-                                                        s.snapshotPages.length > 0
+                                                        storage.hasInvoiceSnapshot(s)
                                                     );
                                                     const savedDateStr = savedCover
                                                         ? new Date(savedCover.snapshotSavedAt || savedCover.updatedAt || savedCover.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
@@ -4072,23 +4168,20 @@ export const SlipManager: React.FC<{
                                                         <>
                                                             {savedCover && (
                                                                 <button
+                                                                    disabled={isInvoiceSnapshotBusy}
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
-                                                                        setForceDisplayPrice(false);
-                                                                        const pagesWithIds = (savedCover.snapshotPages || []).map((sp, sIdx) => ({
-                                                                            ...sp,
-                                                                            id: sp.id || `${ sp.type === 'cover' ? 'site-cover' : sp.type }-${sp.slipNumber || sIdx}-${sIdx}`
-                                                                        }));
-                                                                        setPrintingSlips([savedCover, ...pagesWithIds]);
+                                                                        handleOpenSavedSnapshot(savedCover);
                                                                     }}
-                                                                    className="flex-1 sm:flex-none bg-amber-500 hover:bg-amber-600 text-white px-3 md:px-4 py-2.5 rounded-2xl text-[10px] font-black shadow-xl active:scale-95 transition-all flex items-center justify-center gap-1.5"
+                                                                    className={`flex-1 sm:flex-none bg-amber-500 hover:bg-amber-600 text-white px-3 md:px-4 py-2.5 rounded-2xl text-[10px] font-black shadow-xl active:scale-95 transition-all flex items-center justify-center gap-1.5 ${isInvoiceSnapshotBusy ? 'opacity-60 cursor-wait' : ''}`}
                                                                     title="発行当時に固定保存された請求書控え（明細一式）をそのまま開きます"
                                                                 >
                                                                     <FileText size={13} />
-                                                                    <span>発行済控え ({savedDateStr})</span>
+                                                                    <span>{isInvoiceSnapshotBusy ? '処理中...' : `発行済控え (${savedDateStr})`}</span>
                                                                 </button>
                                                             )}
                                                             <button
+                                                                disabled={isInvoiceSnapshotBusy}
                                                                 onClick={(e) => {
                                                                     e.stopPropagation();
                                                                     if (savedCover) {
@@ -4101,9 +4194,9 @@ export const SlipManager: React.FC<{
                                                                     }
                                                                     handleInvoiceIssuance(c, null, Array.from(sMap.values()).flat() as Slip[]);
                                                                 }}
-                                                                className="flex-1 sm:flex-none bg-blue-600 hover:bg-blue-700 px-4 md:px-6 py-2.5 rounded-2xl text-[10px] font-black uppercase shadow-xl active:scale-95 transition-all"
+                                                                className={`flex-1 sm:flex-none bg-blue-600 hover:bg-blue-700 px-4 md:px-6 py-2.5 rounded-2xl text-[10px] font-black uppercase shadow-xl active:scale-95 transition-all ${isInvoiceSnapshotBusy ? 'opacity-60 cursor-wait' : ''}`}
                                                             >
-                                                                {savedCover ? '請求書を再作成 (更新)' : '一括請求書を発行'}
+                                                                {isInvoiceSnapshotBusy ? '保存中...' : (savedCover ? '請求書を再作成 (更新)' : '一括請求書を発行')}
                                                             </button>
                                                         </>
                                                     );
@@ -4126,8 +4219,7 @@ export const SlipManager: React.FC<{
                                                                         isSlipMatchingCustomer(s, c, matchedCustObj) &&
                                                                         s.constructionName === formattedSite &&
                                                                         s.slipNumber?.startsWith(`DET-${targetMonth.replace('-', '')}-`) &&
-                                                                        Array.isArray(s.snapshotPages) &&
-                                                                        s.snapshotPages.length > 0
+                                                                        storage.hasInvoiceSnapshot(s)
                                                                     );
                                                                     const savedDateStr = savedSiteCover
                                                                         ? new Date(savedSiteCover.snapshotSavedAt || savedSiteCover.updatedAt || savedSiteCover.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
@@ -4136,22 +4228,17 @@ export const SlipManager: React.FC<{
                                                                         <>
                                                                             {savedSiteCover && (
                                                                                 <button
-                                                                                    onClick={() => {
-                                                                                        setForceDisplayPrice(false);
-                                                                                        const pagesWithIds = (savedSiteCover.snapshotPages || []).map((sp, sIdx) => ({
-                                                                                            ...sp,
-                                                                                            id: sp.id || `${ sp.type === 'cover' ? 'site-cover' : sp.type }-${sp.slipNumber || sIdx}-${sIdx}`
-                                                                                        }));
-                                                                                        setPrintingSlips([savedSiteCover, ...pagesWithIds]);
-                                                                                    }}
-                                                                                    className="flex-1 sm:flex-none bg-amber-500 hover:bg-amber-600 text-white px-4 py-2.5 rounded-xl text-[10px] font-black shadow-md transition-all active:scale-95 flex items-center justify-center gap-1"
+                                                                                    disabled={isInvoiceSnapshotBusy}
+                                                                                    onClick={() => handleOpenSavedSnapshot(savedSiteCover)}
+                                                                                    className={`flex-1 sm:flex-none bg-amber-500 hover:bg-amber-600 text-white px-4 py-2.5 rounded-xl text-[10px] font-black shadow-md transition-all active:scale-95 flex items-center justify-center gap-1 ${isInvoiceSnapshotBusy ? 'opacity-60 cursor-wait' : ''}`}
                                                                                     title="発行当時に固定保存された現場別明細控えをそのまま開きます"
                                                                                 >
                                                                                     <FileText size={12} />
-                                                                                    <span>現場控え ({savedDateStr})</span>
+                                                                                    <span>{isInvoiceSnapshotBusy ? '処理中...' : `現場控え (${savedDateStr})`}</span>
                                                                                 </button>
                                                                             )}
                                                                             <button
+                                                                                disabled={isInvoiceSnapshotBusy}
                                                                                 onClick={() => {
                                                                                     if (savedSiteCover) {
                                                                                         const ok = window.confirm(
@@ -4162,9 +4249,9 @@ export const SlipManager: React.FC<{
                                                                                     }
                                                                                     handleInvoiceIssuance(c, sNameVal, slipList);
                                                                                 }}
-                                                                                className="flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl text-[10px] font-black shadow-md transition-all active:scale-95"
+                                                                                className={`flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl text-[10px] font-black shadow-md transition-all active:scale-95 ${isInvoiceSnapshotBusy ? 'opacity-60 cursor-wait' : ''}`}
                                                                             >
-                                                                                {savedSiteCover ? '現場明細を再作成' : '現場別明細発行'}
+                                                                                {isInvoiceSnapshotBusy ? '保存中...' : (savedSiteCover ? '現場明細を再作成' : '現場別明細発行')}
                                                                             </button>
                                                                         </>
                                                                     );

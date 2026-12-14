@@ -115,7 +115,7 @@ export interface SlipItem extends Material {
 
 export type DeliveryTime = 'morning_first' | 'am' | 'afternoon_first' | 'pm' | 'none';
 export type DeliveryDestination = 'site' | 'factory' | 'office' | 'home' | 'bring' | 'carrier' | 'none';
-export type SlipType = 'outbound' | 'return' | 'provisional' | 'reslip' | 'cover' | 'estimate' | 'delivery' | 'invoice';
+export type SlipType = 'outbound' | 'return' | 'provisional' | 'reslip' | 'cover' | 'estimate' | 'delivery' | 'invoice' | 'invoice_snapshot';
 
 export interface Slip {
   id: string;
@@ -158,8 +158,14 @@ export interface Slip {
   documentTax?: number;
   documentGrandTotal?: number;
   // 発行済み請求書控え（スナップショット固定保存）用
-  snapshotPages?: Slip[];
+  snapshotPages?: Slip[];         // 旧形式の互換読み取り用 ＆ 分割チャンク文書内のページ配列
   snapshotSavedAt?: number;
+  snapshotVersion?: number;       // 2 = 分割チャンク保存形式（No.123）
+  snapshotChunkIds?: string[];    // 表紙が保持する分割チャンク文書IDの配列（ページ順）
+  snapshotPageCount?: number;     // 控えの総ページ数（表紙を除く）
+  snapshotCoverId?: string;       // チャンク文書側: 紐づく表紙文書ID
+  snapshotChunkIndex?: number;    // チャンク文書側: 0始まりの連番
+  snapshotChunkTotal?: number;    // チャンク文書側: 総チャンク数
 }
 
 export type EstimateStatus = 'pending' | 'accepted' | 'rejected' | 'converted';

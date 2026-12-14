@@ -86,6 +86,7 @@ const App: React.FC = () => {
                 const snap = await getDocs(collection(db, collName));
                 for (const docSnap of snap.docs) {
                     const data = docSnap.data();
+                    if (data.type === 'invoice_snapshot') continue; // 請求書控え分割チャンクは対象外
                     if (data.customerId && data.siteId) continue; // Already migrated
 
                     const cName = data.customerName || data.supplierName;
