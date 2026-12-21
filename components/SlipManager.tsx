@@ -269,13 +269,25 @@ const SlipPage: React.FC<{
                                 )}
                                 {info.invoiceNumber && <p className="font-bold">登録番号: {info.invoiceNumber}</p>}
                                 <div className="mt-1 flex flex-col items-end gap-0.5">
-                                    <div className="text-slate-600 flex items-center justify-end gap-2 text-[10px] font-bold">
-                                        <span>受注日:</span>
-                                        <span className="font-mono">{slip.orderDate || slip.date || getTodayJSTString()}</span>
-                                    </div>
-                                    <div className="text-slate-600 flex items-center justify-end gap-2 text-[10px] font-bold">
-                                        <span>出庫日:</span>
-                                        <span className="font-mono">{slip.date || getTodayJSTString()}</span>
+                                    <div className="text-slate-600 flex items-center justify-end gap-1 text-[10px] font-bold">
+                                        <span>請求締日:</span>
+                                        {onUpdateSlip ? (
+                                            <input
+                                                type="date"
+                                                value={slip.date || getTodayJSTString()}
+                                                onChange={(e) => {
+                                                    const v = e.target.value;
+                                                    if (/^20\d{2}-\d{2}-\d{2}$/.test(v)) {
+                                                        onUpdateSlip({ date: v });
+                                                    }
+                                                }}
+                                                className="bg-transparent border-none outline-none focus:ring-1 focus:ring-blue-400 rounded p-0.5 text-right w-24 print:hidden cursor-pointer hover:bg-slate-50 font-mono font-bold"
+                                                title="クリックして請求締日を変更"
+                                            />
+                                        ) : (
+                                            <span className="font-mono print:hidden">{slip.date || getTodayJSTString()}</span>
+                                        )}
+                                        <span className="hidden print:inline font-mono">{slip.date || getTodayJSTString()}</span>
                                     </div>
                                 </div>
                             </div>
@@ -1228,6 +1240,7 @@ export const SlipManager: React.FC<{
                 const liveGrand = liveCf + liveSales + liveTax;
                 const liveSites = live.siteSummaries || pSlip.siteSummaries;
                 const sitesChanged = JSON.stringify(pSlip.siteSummaries || []) !== JSON.stringify(liveSites || []);
+                const liveDate = live.date || pSlip.date;
                 if (
                     pSlip.id !== live.id ||
                     (pSlip.previousBillingAmount || 0) !== livePrev ||
@@ -1236,12 +1249,14 @@ export const SlipManager: React.FC<{
                     (pSlip.taxAmount || 0) !== liveTax ||
                     (pSlip.carriedForwardAmount || 0) !== liveCf ||
                     (pSlip.grandTotal || 0) !== liveGrand ||
+                    pSlip.date !== liveDate ||
                     sitesChanged
                 ) {
                     changed = true;
                     return {
                         ...pSlip,
                         id: live.id,
+                        date: liveDate,
                         totalAmount: liveSales,
                         taxAmount: liveTax,
                         ...(liveSites ? { siteSummaries: liveSites } : {}),
