@@ -596,9 +596,9 @@ export const splitSnapshotPagesIntoChunks = (
 
 /**
  * 一括請求書／現場別請求書の表紙と控えページを分割保存する（No.123）
- * 1. 控えページを複数チャンク文書（type='invoice_snapshot'）へ先に保存
- * 2. 全チャンク保存完了後、軽量な表紙文書（snapshotPages を含まず deleteField() で旧巨大フィールドも除去）を保存
- * 3. 再発行でチャンク数が減った場合の余剰旧チャンクを後片付け削除
+ * 1. 保存のたびに世代ID付きの新規チャンクID（${coverId}__snap_${generationId}_${idx}）へ先に保存（既存表紙が指す旧チャンクを上書きしない）
+ * 2. 全チャンク保存完了後、軽量な表紙文書（snapshotPages を含まず deleteField() で旧巨大フィールドも除去）を保存して参照を切替
+ * 3. 旧世代チャンクおよび過去の中断残骸チャンクを後片付け削除
  */
 export const saveInvoiceCoverWithSnapshot = async (params: {
     coverId: string;
@@ -615,7 +615,9 @@ export const saveInvoiceCoverWithSnapshot = async (params: {
     const { coverId, coverData, snapshotPages, snapshotSavedAt, previousChunkIds = [] } = params;
     const now = Date.now();
     const chunks = splitSnapshotPagesIntoChunks(snapshotPages);
-    const chunkIds = chunks.map((_, idx) => `${coverId}__snap_${String(idx).padStart(4, '0')}`);
+    // 世代トークンをチャンクIDに含め、再作成の途中で中断されても既存表紙のチャンクを上書き・混在させない（QA id=239）
+    const generationToken = `${snapshotSavedAt}_${Math.random().toString(36).slice(2, 8)}`;
+    const chunkIds = chunks.map((_, idx) => `${coverId}__snap_${generationToken}_${String(idx).padStart(4, '0')}`);
 
     // 1. チャンク文書を先にバッチ保存（1バッチ最大8チャンク≒2MB以下で Firestore の10MiB制限を余裕で回避）
     const MAX_CHUNKS_PER_BATCH = 8;
@@ -667,7 +669,7 @@ export const saveInvoiceCoverWithSnapshot = async (params: {
         { merge: true }
     );
 
-    // 3. 再発行で不要になった余剰旧チャンクを後片付け削除（本体保存済みのため失敗時はログのみ）
+    // 3. 再発行で不要になった旧世代チャンク・中断残骸チャンクを後片付け削除（本体保存済みのため失敗時はログのみ）
     try {
         const newChunkIdSet = new Set(chunkIds);
         const staleIdSet = new Set<string>();
@@ -702,26 +704,93 @@ export const saveInvoiceCoverWithSnapshot = async (params: {
 };
 
 /**
+ * 読み込んだチャンク群と表紙の整合性（存在・snapshotSavedAt一致・連番/総数・総ページ数）を検証してページ配列を組み立てる（No.123 続き / QA id=239）
+ * - 再作成途中中断などで新旧チャンクが混在・欠損している場合は例外を送出し、混ざった控えを開かせない
+ */
+export const validateAndAssembleSnapshotChunks = (
+    cover: Pick<Slip, 'id' | 'snapshotSavedAt' | 'snapshotPageCount' | 'snapshotChunkIds'>,
+    chunkEntries: Array<{ exists: boolean; data?: Partial<Slip> | null }>
+): Slip[] => {
+    const expectedTotal = chunkEntries.length;
+    const expectedSavedAt = typeof cover.snapshotSavedAt === 'number' ? cover.snapshotSavedAt : undefined;
+    let firstChunkSavedAt: number | undefined = undefined;
+    const pages: Slip[] = [];
+
+    for (let i = 0; i < expectedTotal; i++) {
+        const entry = chunkEntries[i];
+        if (!entry || !entry.exists || !entry.data) {
+            throw new Error(
+                `控えデータの一部（${i + 1}/${expectedTotal}）が見つかりません。請求書を「再作成」して保存し直してください。`
+            );
+        }
+        const data = entry.data;
+        if (cover.id && data.snapshotCoverId && data.snapshotCoverId !== cover.id) {
+            throw new Error(
+                `控えデータの紐づけが一致しません（${i + 1}/${expectedTotal}）。混ざった控えを防ぐため表示を止めました。請求書を「再作成」して保存し直してください。`
+            );
+        }
+        if (typeof data.snapshotChunkIndex === 'number' && data.snapshotChunkIndex !== i) {
+            throw new Error(
+                `控えデータの順序が一致しません（${i + 1}/${expectedTotal}）。再作成の途中で中断された可能性があるため、請求書を「再作成」して保存し直してください。`
+            );
+        }
+        if (typeof data.snapshotChunkTotal === 'number' && data.snapshotChunkTotal !== expectedTotal) {
+            throw new Error(
+                `控えデータの分割数が一致しません（期待: ${expectedTotal} / 読込: ${data.snapshotChunkTotal}）。再作成の途中で中断された可能性があるため、請求書を「再作成」して保存し直してください。`
+            );
+        }
+        if (typeof data.snapshotSavedAt === 'number') {
+            if (expectedSavedAt !== undefined && data.snapshotSavedAt !== expectedSavedAt) {
+                throw new Error(
+                    `控えデータと表紙の保存時刻が一致しません（新旧の控えが混在している可能性があります）。表示を止めましたので、請求書を「再作成」して保存し直してください。`
+                );
+            }
+            if (firstChunkSavedAt === undefined) {
+                firstChunkSavedAt = data.snapshotSavedAt;
+            } else if (data.snapshotSavedAt !== firstChunkSavedAt) {
+                throw new Error(
+                    `控えデータ内に異なる時点のページが混在しています。表示を止めましたので、請求書を「再作成」して保存し直してください。`
+                );
+            }
+        } else if (expectedSavedAt !== undefined) {
+            throw new Error(
+                `控えデータに保存時刻が記録されていません（${i + 1}/${expectedTotal}）。請求書を「再作成」して保存し直してください。`
+            );
+        }
+        if (!Array.isArray(data.snapshotPages)) {
+            throw new Error(
+                `控えデータの形式が不正です（${i + 1}/${expectedTotal}）。請求書を「再作成」して保存し直してください。`
+            );
+        }
+        pages.push(...data.snapshotPages);
+    }
+
+    if (typeof cover.snapshotPageCount === 'number' && pages.length !== cover.snapshotPageCount) {
+        throw new Error(
+            `控えのページ数が表紙の記録と一致しません（期待: ${cover.snapshotPageCount}ページ / 読込: ${pages.length}ページ）。請求書を「再作成」して保存し直してください。`
+        );
+    }
+
+    return pages;
+};
+
+/**
  * 保存済みの請求書控えページをページ順に読み込む（No.123）
- * - 新形式（snapshotChunkIds）の分割チャンクを優先して読み込み、旧形式（表紙内 snapshotPages）も互換読み取りする
+ * - 新形式（snapshotChunkIds）の分割チャンクを優先して読み込み、表紙との整合性を検証する
+ * - 旧形式（表紙内 snapshotPages）も互換読み取りする
  */
 export const loadInvoiceSnapshotPages = async (cover: Slip): Promise<Slip[]> => {
     if (Array.isArray(cover.snapshotChunkIds) && cover.snapshotChunkIds.length > 0) {
         const snaps = await Promise.all(
             cover.snapshotChunkIds.map(chunkId => getDoc(doc(db, COLLECTIONS.SLIPS, chunkId)))
         );
-        const pages: Slip[] = [];
-        for (let i = 0; i < snaps.length; i++) {
-            const snap = snaps[i];
-            if (!snap.exists()) {
-                throw new Error(`控えデータの一部（チャンク ${i + 1}/${snaps.length}）が見つかりません。請求書を再作成して保存し直してください。`);
-            }
-            const data = snap.data() as Slip;
-            if (Array.isArray(data.snapshotPages)) {
-                pages.push(...data.snapshotPages);
-            }
-        }
-        return pages;
+        return validateAndAssembleSnapshotChunks(
+            cover,
+            snaps.map(snap => ({
+                exists: snap.exists(),
+                data: snap.exists() ? (snap.data() as Slip) : null
+            }))
+        );
     }
 
     if (Array.isArray(cover.snapshotPages) && cover.snapshotPages.length > 0) {
