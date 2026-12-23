@@ -122,6 +122,7 @@ export interface Slip {
   groupId?: string;
   slipNumber?: string;
   createdAt: number;
+  updatedAt?: number;
   date: string;
   orderDate?: string;    // 受注日
   shippingDate?: string; // 出庫日/希望日
@@ -152,6 +153,8 @@ export interface Slip {
   previousBillingAmount?: number; // 前回御請求額
   paymentReceived?: number;       // 今回御入金額
   carriedForwardAmount?: number;  // 繰越残高
+  periodStart?: string;           // 集計対象開始日 (YYYY-MM-DD, No.124)
+  periodEnd?: string;             // 集計対象終了日＝請求締日 (YYYY-MM-DD, No.124)
   isReviewed?: boolean;           // 伝票確認済みフラグ
   // 分割表示用
   documentTotal?: number;

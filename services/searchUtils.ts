@@ -112,6 +112,276 @@ export const getBillingPeriod = (targetMonth: string, rawClosingDay?: number): {
     return { start, end, invoiceDate: end };
 };
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * YYYY-MM-DD 形式の日付文字列に日数を加算・減算して YYYY-MM-DD を返します（UTC 基準でタイムゾーン誤差を防止）。
+ */
+export const shiftIsoDate = (isoDate: string, deltaDays: number): string => {
+    if (!ISO_DATE_RE.test(isoDate)) return isoDate;
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+    const yy = dt.getUTCFullYear();
+    const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(dt.getUTCDate()).padStart(2, '0');
+    return `${yy}-${mm}-${dd}`;
+};
+
+/**
+ * 請求書表紙（cover）が対象とする集計期間 { start, end } を返します（No.124）。
+ * - 新形式: periodStart / periodEnd を優先
+ * - 旧形式（欄の無い既存の表紙）: orderDate / date を期間として読む
+ */
+export const getCoverPeriod = (
+    cover?: { periodStart?: string; periodEnd?: string; orderDate?: string; date?: string } | null
+): { start: string; end: string } | null => {
+    if (!cover) return null;
+    const start = cover.periodStart || cover.orderDate || '';
+    const end = cover.periodEnd || cover.date || '';
+    if (!ISO_DATE_RE.test(start) || !ISO_DATE_RE.test(end)) return null;
+    if (start > end) return null;
+    return { start, end };
+};
+
+/**
+ * 指定した終了日(YYYY-MM-DD)が、その取引先の通常の締め日と一致するか判定します（No.124）。
+ */
+export const isRegularClosingDate = (endDate: string, rawClosingDay?: number): boolean => {
+    if (!ISO_DATE_RE.test(endDate)) return false;
+    const targetMonth = endDate.slice(0, 7);
+    const regular = getBillingPeriod(targetMonth, rawClosingDay);
+    return endDate === regular.end;
+};
+
+/**
+ * 終了日と締め日から請求書の期間トークン（通常締め=YYYYMM、臨時締め=YYYYMMDD）を返します（No.124）。
+ */
+export const getInvoicePeriodToken = (endDate: string, rawClosingDay?: number): string => {
+    if (!ISO_DATE_RE.test(endDate)) return endDate.replace(/-/g, '');
+    return isRegularClosingDate(endDate, rawClosingDay)
+        ? endDate.slice(0, 7).replace('-', '')
+        : endDate.replace(/-/g, '');
+};
+
+/**
+ * 一括請求書／現場別明細の伝票番号とドキュメントIDを統一ルールで生成します（No.124）。
+ */
+export const buildInvoiceIdentifiers = (params: {
+    endDate: string;
+    closingDay?: number;
+    safeCustKey: string;
+    existingGlobalSlipNumber?: string;
+    existingGlobalCoverId?: string;
+    siteCode?: string;
+    safeSiteKey?: string;
+    periodTokenOverride?: string;
+}): {
+    periodToken: string;
+    globalSlipNumber: string;
+    globalCoverId: string;
+    siteSlipNumber?: string;
+    siteCoverId?: string;
+} => {
+    const {
+        endDate,
+        closingDay,
+        safeCustKey,
+        existingGlobalSlipNumber,
+        existingGlobalCoverId,
+        siteCode,
+        safeSiteKey,
+        periodTokenOverride
+    } = params;
+    const periodToken = periodTokenOverride || getInvoicePeriodToken(endDate, closingDay);
+    const globalSlipNumber = existingGlobalSlipNumber || `INV-${periodToken}`;
+    const globalCoverId = existingGlobalCoverId || `cover_${safeCustKey}_${globalSlipNumber}`;
+    const siteSlipNumber = siteCode ? `DET-${periodToken}-${siteCode}` : undefined;
+    const siteCoverId = safeSiteKey ? `cover_site_${safeCustKey}_${periodToken}_${safeSiteKey}` : undefined;
+    return { periodToken, globalSlipNumber, globalCoverId, siteSlipNumber, siteCoverId };
+};
+
+export interface BillingCoverLike {
+    id?: string;
+    slipNumber?: string;
+    periodStart?: string;
+    periodEnd?: string;
+    orderDate?: string;
+    date?: string;
+    createdAt?: number;
+    grandTotal?: number;
+    previousBillingAmount?: number;
+    paymentReceived?: number;
+}
+
+/**
+ * 対象月・締め日・既存の全現場一括表紙・任意期間指定から、実際に集計・発行に使う期間を解決します（No.124）。
+ * 優先順位:
+ *  1. 明示的な再作成対象表紙(reissueCover) → その表紙の期間
+ *  2. ユーザーが画面で指定した任意期間(customPeriod) → その指定期間
+ *  3. 対象月の通常番号(INV-YYYYMM)の表紙が既に存在する → その表紙の期間（12/15締め済みのINV-202612等を維持）
+ *  4. 通常の締め期間(getBillingPeriod)。ただし通常期間の途中に終わる既存表紙がある場合はその翌日から開始（1月分→1/1〜1/20）
+ */
+export const resolveCustomerBillingPeriod = (params: {
+    targetMonth: string;
+    closingDay?: number;
+    customerGlobalCovers: BillingCoverLike[];
+    customPeriod?: { start: string; end: string } | null;
+    reissueCover?: BillingCoverLike | null;
+}): {
+    start: string;
+    end: string;
+    invoiceDate: string;
+    isCustomSelected: boolean;
+    adjustedFromPrevCover?: BillingCoverLike;
+    matchedExistingCover?: BillingCoverLike;
+} => {
+    const { targetMonth, closingDay, customerGlobalCovers, customPeriod, reissueCover } = params;
+
+    if (reissueCover) {
+        const p = getCoverPeriod(reissueCover);
+        if (p) {
+            return {
+                start: p.start,
+                end: p.end,
+                invoiceDate: p.end,
+                isCustomSelected: false,
+                matchedExistingCover: reissueCover
+            };
+        }
+    }
+
+    if (customPeriod && ISO_DATE_RE.test(customPeriod.start) && ISO_DATE_RE.test(customPeriod.end) && customPeriod.start <= customPeriod.end) {
+        const token = getInvoicePeriodToken(customPeriod.end, closingDay);
+        const expectedSlipNo = `INV-${token}`;
+        const matched = customerGlobalCovers.find(c => {
+            const p = getCoverPeriod(c);
+            if (p && p.start === customPeriod.start && p.end === customPeriod.end) return true;
+            // 通常番号(INV-YYYYMM)が一致しても、別締日の表紙（例: 12/15締めのINV-202612 vs 12/16〜12/20指定）は別請求書として扱う
+            return Boolean(c.slipNumber === expectedSlipNo && p && p.end === customPeriod.end);
+        });
+        return {
+            start: customPeriod.start,
+            end: customPeriod.end,
+            invoiceDate: customPeriod.end,
+            isCustomSelected: true,
+            matchedExistingCover: matched
+        };
+    }
+
+    const regularSlipNo = `INV-${targetMonth.replace('-', '')}`;
+    const existingRegularCover = customerGlobalCovers.find(c => c.slipNumber === regularSlipNo);
+    if (existingRegularCover) {
+        const p = getCoverPeriod(existingRegularCover);
+        if (p) {
+            return {
+                start: p.start,
+                end: p.end,
+                invoiceDate: p.end,
+                isCustomSelected: false,
+                matchedExistingCover: existingRegularCover
+            };
+        }
+    }
+
+    const base = getBillingPeriod(targetMonth, closingDay);
+    // 通常期間の途中（base.start <= cover.end < base.end）で終わる既存表紙があれば、その翌日から開始して二重請求を防ぐ
+    let latestMidCover: { cover: BillingCoverLike; end: string } | null = null;
+    for (const c of customerGlobalCovers) {
+        const p = getCoverPeriod(c);
+        if (!p) continue;
+        if (p.end >= base.start && p.end < base.end) {
+            if (!latestMidCover || p.end > latestMidCover.end) {
+                latestMidCover = { cover: c, end: p.end };
+            }
+        }
+    }
+
+    if (latestMidCover) {
+        const adjustedStart = shiftIsoDate(latestMidCover.end, 1);
+        return {
+            start: adjustedStart,
+            end: base.end,
+            invoiceDate: base.end,
+            isCustomSelected: false,
+            adjustedFromPrevCover: latestMidCover.cover
+        };
+    }
+
+    return {
+        start: base.start,
+        end: base.end,
+        invoiceDate: base.end,
+        isCustomSelected: false
+    };
+};
+
+/**
+ * 指定期間 [start, end] と1日でも重なる既存の一括請求書表紙をすべて返します（再作成対象の表紙自身は除外）（No.124）。
+ */
+export const findOverlappingGlobalCovers = <T extends BillingCoverLike>(
+    start: string,
+    end: string,
+    customerGlobalCovers: T[],
+    excludeCoverId?: string | null
+): { cover: T; period: { start: string; end: string } }[] => {
+    const overlaps: { cover: T; period: { start: string; end: string } }[] = [];
+    for (const c of customerGlobalCovers) {
+        if (excludeCoverId && c.id && c.id === excludeCoverId) continue;
+        const p = getCoverPeriod(c);
+        if (!p) continue;
+        if (start <= p.end && p.start <= end) {
+            overlaps.push({ cover: c, period: p });
+        }
+    }
+    overlaps.sort((a, b) => a.period.end.localeCompare(b.period.end));
+    return overlaps;
+};
+
+/**
+ * 今回の開始日の前日に終わる一括表紙から前回御請求額を取得し、見つからない場合は暦の前月番号(INV-YYYYMM)へフォールバックします（No.124）。
+ */
+export const findPreviousBillingCover = <T extends BillingCoverLike>(params: {
+    start: string;
+    end: string;
+    customerGlobalCovers: T[];
+    excludeCoverId?: string | null;
+}): T | undefined => {
+    const { start, end, customerGlobalCovers, excludeCoverId } = params;
+    const candidates = customerGlobalCovers.filter(c => !(excludeCoverId && c.id && c.id === excludeCoverId));
+
+    // 1. 今回の開始日の前日に終わる一括表紙を最優先で探す（12/15締→12/31締→1/20締の連鎖）
+    const expectedPrevEnd = shiftIsoDate(start, -1);
+    const exactPrev = candidates
+        .filter(c => getCoverPeriod(c)?.end === expectedPrevEnd)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
+    if (exactPrev) return exactPrev;
+
+    // 2. フォールバック: 終了日の暦の前月番号 (INV-YYYYMM)
+    if (ISO_DATE_RE.test(end)) {
+        const [ey, em] = end.slice(0, 7).split('-').map(Number);
+        const [py, pm] = em === 1 ? [ey - 1, 12] : [ey, em - 1];
+        const prevInvSlipNumber = `INV-${py}${String(pm).padStart(2, '0')}`;
+        return candidates.find(c => c.slipNumber === prevInvSlipNumber);
+    }
+    return undefined;
+};
+
+/**
+ * 顧客の既存一括表紙のうち、期間終了日が最も新しい1件（取り消し可能な最新請求書）を返します（No.124）。
+ */
+export const findLatestGlobalCover = <T extends BillingCoverLike>(customerGlobalCovers: T[]): T | undefined => {
+    let best: { cover: T; end: string; createdAt: number } | null = null;
+    for (const c of customerGlobalCovers) {
+        const p = getCoverPeriod(c);
+        if (!p) continue;
+        const created = c.createdAt || 0;
+        if (!best || p.end > best.end || (p.end === best.end && created > best.createdAt)) {
+            best = { cover: c, end: p.end, createdAt: created };
+        }
+    }
+    return best?.cover;
+};
+
 const extractNaturalChunks = (s: string): (string | number)[] => {
     let cached = naturalChunksCache.get(s);
     if (cached !== undefined) return cached;
