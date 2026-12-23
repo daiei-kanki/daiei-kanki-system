@@ -3322,7 +3322,7 @@ export const SlipManager: React.FC<{
     }, []);
 
     const handleClose = () => {
-        if (isSaving || savingLockRef.current) return;
+        if (isSaving || savingLockRef.current || isInvoiceSnapshotBusy) return;
         if (editingSlipId) {
             if (!window.confirm("編集内容が保存されていませんがよろしいですか？")) {
                 return;

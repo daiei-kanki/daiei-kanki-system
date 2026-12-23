@@ -594,11 +594,66 @@ export const splitSnapshotPagesIntoChunks = (
     return chunks;
 };
 
+const ORPHAN_SNAPSHOT_CLEANUP_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 後片付けで削除してよい旧チャンクIDを選定する純粋関数（No.123 / QA id=253）
+ * - 最新表紙がすでに自分の世代（expectedChunkIds）を指していない場合は、別端末/再実行の同時書込みに上書きされたため何も消さない
+ * - 削除対象は「今回の表紙切替で直前に置換した旧世代チャンク(replacedChunkIds)」と「1日以上前に作成された未参照の孤立チャンク」のみに限定し、
+ *   同時実行中の他端末が書き込んでいる新しい世代のチャンクを誤削除しない
+ */
+export const selectStaleSnapshotChunkIds = (params: {
+    latestCoverChunkIds: string[];
+    expectedChunkIds: string[];
+    replacedChunkIds: string[];
+    existingChunks: Array<{ id: string; snapshotSavedAt?: number; updatedAt?: number; createdAt?: number }>;
+    now: number;
+    orphanMinAgeMs?: number;
+}): string[] => {
+    const {
+        latestCoverChunkIds,
+        expectedChunkIds,
+        replacedChunkIds,
+        existingChunks,
+        now,
+        orphanMinAgeMs = ORPHAN_SNAPSHOT_CLEANUP_MIN_AGE_MS
+    } = params;
+
+    // 最新の表紙が自分の世代を指していなければ何も消さない
+    if (
+        latestCoverChunkIds.length !== expectedChunkIds.length ||
+        !expectedChunkIds.every((id, idx) => latestCoverChunkIds[idx] === id)
+    ) {
+        return [];
+    }
+
+    const liveIdSet = new Set(latestCoverChunkIds);
+    const staleIdSet = new Set<string>();
+
+    // 1. 表紙切替トランザクション直前に表紙が指していた旧世代チャンクを確実に削除
+    replacedChunkIds.forEach(oldId => {
+        if (oldId && !liveIdSet.has(oldId)) staleIdSet.add(oldId);
+    });
+
+    // 2. 途中中断などで孤立したチャンクは、保存から1日以上経過した物だけを削除（同時実行中の新しい世代を保護）
+    existingChunks.forEach(ch => {
+        if (!ch.id || liveIdSet.has(ch.id)) return;
+        const ts = typeof ch.snapshotSavedAt === 'number'
+            ? ch.snapshotSavedAt
+            : (typeof ch.updatedAt === 'number' ? ch.updatedAt : (typeof ch.createdAt === 'number' ? ch.createdAt : 0));
+        if (now - ts >= orphanMinAgeMs) {
+            staleIdSet.add(ch.id);
+        }
+    });
+
+    return Array.from(staleIdSet);
+};
+
 /**
  * 一括請求書／現場別請求書の表紙と控えページを分割保存する（No.123）
  * 1. 保存のたびに世代ID付きの新規チャンクID（${coverId}__snap_${generationId}_${idx}）へ先に保存（既存表紙が指す旧チャンクを上書きしない）
- * 2. 全チャンク保存完了後、軽量な表紙文書（snapshotPages を含まず deleteField() で旧巨大フィールドも除去）を保存して参照を切替
- * 3. 旧世代チャンクおよび過去の中断残骸チャンクを後片付け削除
+ * 2. 全チャンク保存完了後、トランザクションで表紙の直前チャンク一覧を取得しつつ軽量な表紙文書（snapshotPages は deleteField() で除去）へ切替
+ * 3. 表紙を読み直し、まだ自分の世代を指している時だけ「直前に置換した旧チャンク」と「1日以上前の孤立チャンク」を安全に削除（同時実行の相互削除を防止・QA id=253）
  */
 export const saveInvoiceCoverWithSnapshot = async (params: {
     coverId: string;
@@ -652,37 +707,58 @@ export const saveInvoiceCoverWithSnapshot = async (params: {
         await batch.commit();
     }
 
-    // 2. 全チャンク保存成功後に軽量な表紙文書を保存（旧形式の表紙内 snapshotPages も deleteField() で除去）
+    // 2. 全チャンク保存成功後、トランザクションで直前の表紙が指していた旧チャンクIDを正確に捕捉しつつ表紙を更新
     const { snapshotPages: _dropLegacy, id: _dropId, ...coverWithoutSnapshots } = coverData as any;
     const sanitizedCover = sanitizeData(coverWithoutSnapshots);
-    await setDoc(
-        doc(db, COLLECTIONS.SLIPS, coverId),
-        {
-            ...sanitizedCover,
-            snapshotVersion: 2,
-            snapshotChunkIds: chunkIds,
-            snapshotPageCount: snapshotPages.length,
-            snapshotSavedAt,
-            snapshotPages: deleteField(),
-            updatedAt: now
-        },
-        { merge: true }
-    );
+    const coverRef = doc(db, COLLECTIONS.SLIPS, coverId);
+    let replacedChunkIds: string[] = [...previousChunkIds];
+    await runTransaction(db, async (tx) => {
+        const prevSnap = await tx.get(coverRef);
+        if (prevSnap.exists()) {
+            const prevData = prevSnap.data() as Slip;
+            if (Array.isArray(prevData.snapshotChunkIds)) {
+                replacedChunkIds = prevData.snapshotChunkIds;
+            }
+        }
+        tx.set(
+            coverRef,
+            {
+                ...sanitizedCover,
+                snapshotVersion: 2,
+                snapshotChunkIds: chunkIds,
+                snapshotPageCount: snapshotPages.length,
+                snapshotSavedAt,
+                snapshotPages: deleteField(),
+                updatedAt: now
+            },
+            { merge: true }
+        );
+    });
 
-    // 3. 再発行で不要になった旧世代チャンク・中断残骸チャンクを後片付け削除（本体保存済みのため失敗時はログのみ）
+    // 3. 安全な後片付け（最新表紙を再読込し、自分の世代のままの時だけ直前置換分＋1日以上前の孤立チャンクを削除・QA id=253）
     try {
-        const newChunkIdSet = new Set(chunkIds);
-        const staleIdSet = new Set<string>();
-        previousChunkIds.forEach(oldId => {
-            if (oldId && !newChunkIdSet.has(oldId)) staleIdSet.add(oldId);
-        });
+        const latestCoverSnap = await getDoc(coverRef);
+        const latestCoverData = latestCoverSnap.exists() ? (latestCoverSnap.data() as Slip) : null;
+        const latestCoverChunkIds = Array.isArray(latestCoverData?.snapshotChunkIds) ? latestCoverData!.snapshotChunkIds : [];
+
         const existingChunksSnap = await getDocs(
             query(collection(db, COLLECTIONS.SLIPS), where('snapshotCoverId', '==', coverId))
         );
-        existingChunksSnap.docs.forEach(d => {
-            if (!newChunkIdSet.has(d.id)) staleIdSet.add(d.id);
+        const staleIds = selectStaleSnapshotChunkIds({
+            latestCoverChunkIds,
+            expectedChunkIds: chunkIds,
+            replacedChunkIds,
+            existingChunks: existingChunksSnap.docs.map(d => {
+                const data = d.data() as any;
+                return {
+                    id: d.id,
+                    snapshotSavedAt: data.snapshotSavedAt,
+                    updatedAt: data.updatedAt,
+                    createdAt: data.createdAt
+                };
+            }),
+            now: Date.now()
         });
-        const staleIds = Array.from(staleIdSet);
         const DELETE_BATCH_SIZE = 400;
         for (let i = 0; i < staleIds.length; i += DELETE_BATCH_SIZE) {
             const batch = writeBatch(db);
