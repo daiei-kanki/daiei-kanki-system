@@ -1204,6 +1204,7 @@ export const SlipManager: React.FC<{
     const [historySearchQuery, setHistorySearchQuery] = useState('');
     const [expandedCustomers, setExpandedCustomers] = useState<Set<string>>(new Set<string>());
     const [customPeriodsByCustomer, setCustomPeriodsByCustomer] = useState<Record<string, { start: string; end: string }>>({});
+    const [periodDraftsByCustomer, setPeriodDraftsByCustomer] = useState<Record<string, { start: string; end: string }>>({});
     const [periodEditorOpenCustomer, setPeriodEditorOpenCustomer] = useState<string | null>(null);
     const [showCustomAddCustomerBar, setShowCustomAddCustomerBar] = useState(false);
     const [customAddCustomerName, setCustomAddCustomerName] = useState('');
@@ -1213,7 +1214,7 @@ export const SlipManager: React.FC<{
     const [isSaving, setIsSaving] = useState(false);
     const savingLockRef = useRef(false);
     const lastCoverLocalEditRef = useRef<number>(0);
-    const latestCoverInputRef = useRef<Record<string, { prev?: number; pay?: number }>>({});
+    const latestCoverInputRef = useRef<Record<string, { prev?: number; pay?: number; createdAt?: number }>>({});
     const [coverSyncTick, setCoverSyncTick] = useState(0);
     const [isInvoiceSnapshotBusy, setIsInvoiceSnapshotBusy] = useState(false);
     const [previewSaveError, setPreviewSaveError] = useState<string | null>(null);
@@ -2356,7 +2357,7 @@ export const SlipManager: React.FC<{
                     const coversLabel = Array.from(issuedOtherCovers).join('、');
                     const ok = window.confirm(
                         `⚠️ 明細の納品日に、すでに発行済みの請求書期間（${coversLabel}）が含まれています。\n\n` +
-                        `このまま保存すると、この明細は該当の発行済み請求書の「請求書を再作成 (更新)」を行うまで請求書へ反映されなくなります。\n` +
+                        `このまま保存すると、この明細は該当の発行済み請求書の「再作成」を行うまで請求書へ反映されなくなります。\n` +
                         `保存してよろしいですか？`
                     );
                     if (!ok) {
@@ -2696,14 +2697,18 @@ export const SlipManager: React.FC<{
         if (!targetSite) {
             const candidateSlipNo = `INV-${resolvedPeriodToken}`;
             const coverByCandidateNo = customerGlobalCovers.filter(c => c.slipNumber === candidateSlipNo);
-            const sameEndCoverByCandidate = coverByCandidateNo.find(c => getCoverPeriod(c)?.end === end);
+            // 開始日と終了日の両方が一致する既存表紙だけを再作成対象とする（終了日だけ同じ場合は重複チェックで止める・QA id=252 1つ目）
+            const samePeriodCoverByCandidate = coverByCandidateNo.find(c => {
+                const p = getCoverPeriod(c);
+                return Boolean(p && p.start === start && p.end === end);
+            });
 
             if (reissueGlobalCover) {
                 existingGlobalCover = reissueGlobalCover;
             } else if (resolvedPeriod.matchedExistingCover) {
                 existingGlobalCover = resolvedPeriod.matchedExistingCover as Slip;
-            } else if (sameEndCoverByCandidate) {
-                existingGlobalCover = sameEndCoverByCandidate;
+            } else if (samePeriodCoverByCandidate) {
+                existingGlobalCover = samePeriodCoverByCandidate;
             }
 
             // 通常番号(INV-YYYYMM)が別締日の既存表紙（例: 12/15締めのINV-202612）で使われている場合は YYYYMMDD 番号へ回避
@@ -2725,25 +2730,31 @@ export const SlipManager: React.FC<{
             deterministicGlobalCoverId = ids.globalCoverId;
 
             if (existingGlobalCover?.id) {
-                duplicateGlobalCoversToClean = customerGlobalCovers.filter(mc =>
-                    mc.id &&
-                    mc.id !== existingGlobalCover!.id &&
-                    mc.slipNumber === globalSlipNumber &&
-                    getCoverPeriod(mc)?.end === end
-                );
+                duplicateGlobalCoversToClean = customerGlobalCovers.filter(mc => {
+                    const mp = getCoverPeriod(mc);
+                    return Boolean(
+                        mc.id &&
+                        mc.id !== existingGlobalCover!.id &&
+                        mc.slipNumber === globalSlipNumber &&
+                        mp && mp.start === start && mp.end === end
+                    );
+                });
             }
 
-            // 1. 期間重複チェック（1日でも重なれば発行前に停止して重なる請求書を表示）
+            // 1. 期間重複チェック（1日でも重なれば発行前に停止して重なる請求書を表示・QA id=252 6つ目）
             const overlaps = findOverlappingGlobalCovers(start, end, customerGlobalCovers, existingGlobalCover?.id);
             if (overlaps.length > 0) {
                 const overlapLines = overlaps
                     .map(o => `・${o.cover.slipNumber || '(番号なし)'}（${o.period.start} 〜 ${o.period.end}）`)
                     .join('\n');
+                const latestOverlapEnd = overlaps[overlaps.length - 1].period.end;
+                const suggestedStart = shiftIsoDate(latestOverlapEnd, 1);
                 alert(
                     `⚠️ すでに発行済みの請求書と期間が重なっているため発行できません（二重請求防止）。\n\n` +
                     `指定期間: ${start} 〜 ${end}\n` +
                     `【重なっている請求書】\n${overlapLines}\n\n` +
-                    `期間が重ならないように開始日・請求締日を調整するか、最新の請求書を取り消してから出し直してください。`
+                    `「期間指定」から、開始日を前の請求締日の翌日（${suggestedStart}）へ直して発行してください。\n` +
+                    `※ まだお客様へ渡していない最新の請求書に限り、「取消」で消してから出し直すこともできます（すでにお客様へ渡した請求書は取り消さないでください）。`
                 );
                 return;
             }
@@ -3138,6 +3149,7 @@ export const SlipManager: React.FC<{
                         snapshotPageCount: savedMeta.snapshotPageCount,
                         snapshotSavedAt
                     };
+                    delete latestCoverInputRef.current[coverDocId];
                 } else {
                     const { snapshotPages: _drop, ...lightSiteCoverDoc } = allDocs[0] as any;
                     const formattedSite = formatSiteName(lightSiteCoverDoc.constructionName);
@@ -3216,6 +3228,7 @@ export const SlipManager: React.FC<{
             `対象期間: ${periodStr}\n` +
             `今回御請求額: ¥${(cover.grandTotal || 0).toLocaleString()}\n\n` +
             `※ 表紙と保存済みの発行済控えが削除され、正しい期間で出し直せるようになります。\n` +
+            `※ 表紙に手入力した「前回御請求額」「今回御入金額」も一緒に消えます。\n` +
             `※ 元の仮納品書・返品伝票は一切消えません。`
         );
         if (!ok) return;
@@ -3223,6 +3236,7 @@ export const SlipManager: React.FC<{
         setIsInvoiceSnapshotBusy(true);
         try {
             await storage.deleteInvoiceCoverWithSnapshots(cover.id);
+            delete latestCoverInputRef.current[cover.id];
         } catch (err: any) {
             console.error('Failed to cancel latest invoice cover:', err);
             alert(`請求書の取り消しに失敗しました。\n\n詳細: ${err?.message || String(err)}`);
@@ -3468,6 +3482,17 @@ export const SlipManager: React.FC<{
                 const currentSiteKey = s.constructionName || '一般・共通';
                 if (!siteMap.has(currentSiteKey)) siteMap.set(currentSiteKey, []);
                 siteMap.get(currentSiteKey)!.push(slipWithPeriodAmt);
+            } else {
+                // 通常の締め期間内に伝票があるが現在の表示期間外（発行済など）に隠れている場合も顧客カードを表示し、1行案内を出せるようにする（QA id=252 7つ目）
+                const regularBase = getBillingPeriod(targetMonth, customer?.closingDay || 99);
+                const isInRegularBase = s.type === 'return'
+                    ? (s.date >= regularBase.start && s.date <= regularBase.end)
+                    : (hasItems
+                        ? s.items.some(i => { const eff = i.date || s.date; return eff >= regularBase.start && eff <= regularBase.end; })
+                        : (s.date >= regularBase.start && s.date <= regularBase.end));
+                if (isInRegularBase && !map.has(canonicalCustomerName)) {
+                    map.set(canonicalCustomerName, new Map());
+                }
             }
         });
 
@@ -3943,14 +3968,16 @@ export const SlipManager: React.FC<{
                                                             const rawCover = rawPrintingSlips.find(s => s.type === 'cover' && (s.id === baseId || s.slipNumber === slip.slipNumber));
                                                             const latestCover = slips.find(s => s.id === baseId) || slips.find(s => s.type === 'cover' && ((slip.customerId && s.customerId === slip.customerId) || s.customerName === slip.customerName || normalizeForSearch(s.customerName || '') === normalizeForSearch(slip.customerName || '')) && s.constructionName === '全現場一括集計' && s.slipNumber === slip.slipNumber);
                                                             const baseCover = latestCover || rawCover || slip;
-                                                            const prevTracked = latestCoverInputRef.current[baseId] || {};
+                                                            const rawTracked = latestCoverInputRef.current[baseId];
+                                                            // 取消後の再作成や別端末での再作成時は createdAt が変わるため、古い表紙の入力キャッシュを引き継がない（QA id=252 3つ目）
+                                                            const prevTracked = (rawTracked && rawTracked.createdAt === baseCover.createdAt) ? rawTracked : {};
                                                             const p = (updates.previousBillingAmount !== undefined)
                                                                 ? updates.previousBillingAmount
                                                                 : (prevTracked.prev !== undefined ? prevTracked.prev : (baseCover.previousBillingAmount || 0));
                                                             const r = (updates.paymentReceived !== undefined)
                                                                 ? updates.paymentReceived
                                                                 : (prevTracked.pay !== undefined ? prevTracked.pay : (baseCover.paymentReceived || 0));
-                                                            latestCoverInputRef.current[baseId] = { prev: p, pay: r };
+                                                            latestCoverInputRef.current[baseId] = { prev: p, pay: r, createdAt: baseCover.createdAt };
                                                             const cf = p - r;
                                                             const sales = baseCover.totalAmount ?? slip.totalAmount ?? 0;
                                                             const tax = baseCover.taxAmount ?? Math.round(sales * 0.1);
@@ -4393,6 +4420,7 @@ export const SlipManager: React.FC<{
                                             onChange={e => {
                                                 setTargetMonth(e.target.value);
                                                 setCustomPeriodsByCustomer({});
+                                                setPeriodDraftsByCustomer({});
                                                 setPeriodEditorOpenCustomer(null);
                                             }}
                                             className="px-4 py-2.5 border rounded-2xl font-black bg-slate-50 outline-none"
@@ -4456,9 +4484,11 @@ export const SlipManager: React.FC<{
                                                     const latestCov = findLatestGlobalCover(cCovers);
                                                     const latestEnd = getCoverPeriod(latestCov)?.end;
                                                     const monthEnd = getBillingPeriod(targetMonth, 99).end;
-                                                    if (latestEnd && latestEnd < monthEnd && latestEnd.startsWith(targetMonth)) {
-                                                        setCustomAddStart(shiftIsoDate(latestEnd, 1));
-                                                        setCustomAddEnd(monthEnd);
+                                                    if (latestEnd && latestEnd.startsWith(targetMonth)) {
+                                                        const nextStart = shiftIsoDate(latestEnd, 1);
+                                                        const nextStartMonthEnd = getBillingPeriod(nextStart.slice(0, 7), 99).end;
+                                                        setCustomAddStart(nextStart);
+                                                        setCustomAddEnd(nextStartMonthEnd);
                                                     } else {
                                                         const defP = resolveCustomerBillingPeriod({ targetMonth, closingDay: cObj?.closingDay || 99, customerGlobalCovers: cCovers });
                                                         setCustomAddStart(defP.start);
@@ -4524,13 +4554,71 @@ export const SlipManager: React.FC<{
                                         .sort((a, b) => (getCoverPeriod(a)?.end || '').localeCompare(getCoverPeriod(b)?.end || ''));
                                     const latestGlobalCover = findLatestGlobalCover(customerGlobalCovers);
                                     const isPeriodEditorOpen = periodEditorOpenCustomer === c;
-                                    const formatShortDate = (d: string) => d.length === 10 ? `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}` : d;
+                                    // 年を含めて表示し、年の打ち間違いにすぐ気づけるようにする（QA id=252 5つ目）
+                                    const formatDateWithYear = (d: string) => d.length === 10 ? `${d.slice(0, 4)}/${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}` : d;
                                     const monthLastDate = getBillingPeriod(targetMonth, 99).end;
                                     const latestEndInOrBeforeMonth = customerGlobalCovers
                                         .map(cov => getCoverPeriod(cov)?.end || '')
                                         .filter(ed => ed && ed < monthLastDate)
                                         .sort()
                                         .pop();
+                                    // 「前回の翌日〜月末」の終了日は、対象月の末日ではなく開始日の月の末日にする（QA id=252 4つ目）
+                                    const quickNextStart = latestEndInOrBeforeMonth ? shiftIsoDate(latestEndInOrBeforeMonth, 1) : '';
+                                    const quickNextEnd = quickNextStart ? getBillingPeriod(quickNextStart.slice(0, 7), 99).end : '';
+
+                                    // 入力途中の値で勝手に元へ戻らないよう、期間指定欄はドラフト状態を持ち onBlur/適用 で確定する（QA id=252 5つ目）
+                                    const draftPeriod = periodDraftsByCustomer[c] || { start: activePeriod.start, end: activePeriod.end };
+                                    const isDraftRangeInvalid = Boolean(
+                                        /^\d{4}-\d{2}-\d{2}$/.test(draftPeriod.start) &&
+                                        /^\d{4}-\d{2}-\d{2}$/.test(draftPeriod.end) &&
+                                        draftPeriod.start > draftPeriod.end
+                                    );
+                                    const commitPeriodDraft = (nextStart: string, nextEnd: string) => {
+                                        if (!/^\d{4}-\d{2}-\d{2}$/.test(nextStart) || !/^\d{4}-\d{2}-\d{2}$/.test(nextEnd)) return;
+                                        if (nextStart > nextEnd) return;
+                                        setCustomPeriodsByCustomer(prev => ({
+                                            ...prev,
+                                            [c]: { start: nextStart, end: nextEnd }
+                                        }));
+                                    };
+
+                                    // 通常の締め期間内に現在の表示期間外の伝票（12/31締め済み等）がある時は枚数と日付を1行で知らせる（QA id=252 7つ目）
+                                    const regularPeriodForMonth = getBillingPeriod(targetMonth, custClosingDay);
+                                    const hiddenRegularInfo = (() => {
+                                        if (regularPeriodForMonth.start === activePeriod.start && regularPeriodForMonth.end === activePeriod.end) {
+                                            return null;
+                                        }
+                                        const hiddenDates = new Set<string>();
+                                        let hiddenCount = 0;
+                                        archivedSlips.forEach(sl => {
+                                            if (!isSlipMatchingCustomer(sl, c, matchedCustObj)) return;
+                                            const hasItems = Array.isArray(sl.items) && sl.items.length > 0;
+                                            const hiddenMatchedDates: string[] = [];
+                                            if (sl.type === 'return') {
+                                                const inReg = sl.date >= regularPeriodForMonth.start && sl.date <= regularPeriodForMonth.end;
+                                                const inAct = sl.date >= activePeriod.start && sl.date <= activePeriod.end;
+                                                if (inReg && !inAct) hiddenMatchedDates.push(sl.date);
+                                            } else if (hasItems) {
+                                                sl.items.forEach(it => {
+                                                    const eff = it.date || sl.date;
+                                                    const inReg = eff >= regularPeriodForMonth.start && eff <= regularPeriodForMonth.end;
+                                                    const inAct = eff >= activePeriod.start && eff <= activePeriod.end;
+                                                    if (inReg && !inAct) hiddenMatchedDates.push(eff);
+                                                });
+                                            } else {
+                                                const inReg = sl.date >= regularPeriodForMonth.start && sl.date <= regularPeriodForMonth.end;
+                                                const inAct = sl.date >= activePeriod.start && sl.date <= activePeriod.end;
+                                                if (inReg && !inAct) hiddenMatchedDates.push(sl.date);
+                                            }
+                                            if (hiddenMatchedDates.length > 0) {
+                                                hiddenCount++;
+                                                hiddenMatchedDates.forEach(d => hiddenDates.add(d));
+                                            }
+                                        });
+                                        if (hiddenCount === 0) return null;
+                                        const sortedDates = Array.from(hiddenDates).sort();
+                                        return { count: hiddenCount, dates: sortedDates };
+                                    })();
 
                                     return (
                                     <div key={c} className="bg-white rounded-[2.5rem] shadow-sm border overflow-hidden">
@@ -4541,7 +4629,7 @@ export const SlipManager: React.FC<{
                                                     <h3 className="text-lg md:text-xl font-black truncate">{c}</h3>
                                                     <span className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-black border whitespace-nowrap ${activePeriod.isCustomSelected ? 'bg-amber-400/20 text-amber-300 border-amber-400/40' : activePeriod.adjustedFromPrevCover ? 'bg-sky-400/20 text-sky-300 border-sky-400/40' : 'bg-white/10 text-slate-300 border-white/15'}`}>
                                                         {activePeriod.isCustomSelected ? '指定期間: ' : '対象期間: '}
-                                                        {formatShortDate(activePeriod.start)}〜{formatShortDate(activePeriod.end)}
+                                                        {formatDateWithYear(activePeriod.start)}〜{formatDateWithYear(activePeriod.end)}
                                                         {activePeriod.adjustedFromPrevCover ? ' (前回翌日〜)' : ''}
                                                     </span>
                                                     {isAdminUnlocked && (
@@ -4563,7 +4651,16 @@ export const SlipManager: React.FC<{
                                                         disabled={isInvoiceSnapshotBusy}
                                                         onClick={(e) => {
                                                             e.stopPropagation();
-                                                            setPeriodEditorOpenCustomer(prev => prev === c ? null : c);
+                                                            setPeriodEditorOpenCustomer(prev => {
+                                                                const opening = prev !== c;
+                                                                if (opening) {
+                                                                    setPeriodDraftsByCustomer(dp => ({
+                                                                        ...dp,
+                                                                        [c]: { start: activePeriod.start, end: activePeriod.end }
+                                                                    }));
+                                                                }
+                                                                return opening ? c : null;
+                                                            });
                                                         }}
                                                         className={`px-3 py-2 rounded-2xl text-[10px] font-black border transition-all flex items-center gap-1.5 ${activePeriod.isCustomSelected ? 'bg-amber-500/25 border-amber-400 text-amber-200 hover:bg-amber-500/35' : isPeriodEditorOpen ? 'bg-white/25 border-white/40 text-white' : 'bg-white/10 border-white/15 text-slate-200 hover:bg-white/20'}`}
                                                         title="決算などでいつもと違う開始日・請求締日を指定して請求書を発行します"
@@ -4594,9 +4691,9 @@ export const SlipManager: React.FC<{
                                                         {isInvoiceSnapshotBusy
                                                             ? '保存中...'
                                                             : activePeriod.matchedExistingCover
-                                                                ? `請求書を再作成 (${formatShortDate(activePeriod.end)}締)`
+                                                                ? `請求書を再作成 (${formatDateWithYear(activePeriod.end)}締)`
                                                                 : activePeriod.isCustomSelected
-                                                                    ? `一括請求書を発行 (${formatShortDate(activePeriod.start)}〜${formatShortDate(activePeriod.end)})`
+                                                                    ? `一括請求書を発行 (${formatDateWithYear(activePeriod.start)}〜${formatDateWithYear(activePeriod.end)})`
                                                                     : '一括請求書を発行'}
                                                     </button>
                                                     {expandedCustomers.has(c) ? <ChevronDown size={24} className="shrink-0" /> : <ChevronRight size={24} className="shrink-0" />}
@@ -4610,7 +4707,7 @@ export const SlipManager: React.FC<{
                                                         const covP = getCoverPeriod(cov);
                                                         const covSavedStr = new Date(cov.snapshotSavedAt || cov.updatedAt || cov.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
                                                         const isLatest = Boolean(latestGlobalCover?.id && cov.id === latestGlobalCover.id);
-                                                        const endShort = covP ? formatShortDate(covP.end) : '';
+                                                        const endLabel = covP ? formatDateWithYear(covP.end) : '';
                                                         const rangeTitle = covP ? `${cov.slipNumber}（${covP.start} 〜 ${covP.end}）` : (cov.slipNumber || '');
                                                         const hasSnap = storage.hasInvoiceSnapshot(cov);
                                                         return (
@@ -4624,12 +4721,12 @@ export const SlipManager: React.FC<{
                                                                         title={`${rangeTitle} の発行済控えを開きます`}
                                                                     >
                                                                         <FileText size={12} />
-                                                                        <span>{isInvoiceSnapshotBusy ? '処理中...' : `発行済控え ${endShort}締 (${covSavedStr})`}</span>
+                                                                        <span>{isInvoiceSnapshotBusy ? '処理中...' : `発行済控え ${endLabel}締 (${covSavedStr})`}</span>
                                                                     </button>
                                                                 ) : (
                                                                     <span className="bg-slate-700 text-slate-200 px-3 py-2 text-[10px] font-black flex items-center gap-1.5" title={rangeTitle}>
                                                                         <FileText size={12} />
-                                                                        <span>{cov.slipNumber || '請求書'} {endShort}締</span>
+                                                                        <span>{cov.slipNumber || '請求書'} {endLabel}締</span>
                                                                     </span>
                                                                 )}
                                                                 <button
@@ -4666,6 +4763,17 @@ export const SlipManager: React.FC<{
                                             )}
                                         </div>
 
+                                        {/* 通常の締め期間内に表示期間外の伝票がある場合の1行案内（QA id=252 7つ目） */}
+                                        {hiddenRegularInfo && (
+                                            <div className="px-6 py-2.5 bg-sky-50 border-b border-sky-200 text-[11px] font-bold text-sky-900 flex flex-wrap items-center gap-2">
+                                                <Info size={14} className="text-sky-600 shrink-0" />
+                                                <span>
+                                                    通常の締め期間（{formatDateWithYear(regularPeriodForMonth.start)}〜{formatDateWithYear(regularPeriodForMonth.end)}）のうち、現在の表示期間外にある伝票が <strong>{hiddenRegularInfo.count}枚</strong> あります
+                                                    （日付: {hiddenRegularInfo.dates.slice(0, 6).map(formatDateWithYear).join(', ')}{hiddenRegularInfo.dates.length > 6 ? ` 他${hiddenRegularInfo.dates.length - 6}日` : ''}／消えていません。「期間指定」で確認できます）
+                                                </span>
+                                            </div>
+                                        )}
+
                                         {/* 任意期間指定パネル（決算などの臨時締日・同月複数回締め用・No.124） */}
                                         {isPeriodEditorOpen && (
                                             <div className="px-6 py-4 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center gap-3">
@@ -4675,48 +4783,62 @@ export const SlipManager: React.FC<{
                                                 <div className="flex items-center gap-1.5">
                                                     <input
                                                         type="date"
-                                                        value={activePeriod.start}
+                                                        value={draftPeriod.start}
                                                         onChange={e => {
                                                             const nextStart = e.target.value;
-                                                            if (!nextStart) return;
-                                                            setCustomPeriodsByCustomer(prev => ({
+                                                            setPeriodDraftsByCustomer(prev => ({
                                                                 ...prev,
-                                                                [c]: { start: nextStart, end: (prev[c]?.end || activePeriod.end) }
+                                                                [c]: { start: nextStart, end: (prev[c]?.end ?? activePeriod.end) }
                                                             }));
                                                         }}
-                                                        className="px-3 py-1.5 bg-white border border-amber-300 rounded-xl font-mono text-xs font-bold text-slate-800"
+                                                        onBlur={e => commitPeriodDraft(e.target.value, draftPeriod.end)}
+                                                        onKeyDown={e => { if (e.key === 'Enter') commitPeriodDraft((e.target as HTMLInputElement).value, draftPeriod.end); }}
+                                                        className={`px-3 py-1.5 bg-white border rounded-xl font-mono text-xs font-bold text-slate-800 ${isDraftRangeInvalid ? 'border-rose-400' : 'border-amber-300'}`}
                                                     />
                                                     <span className="text-xs font-black text-amber-800">〜</span>
                                                     <input
                                                         type="date"
-                                                        value={activePeriod.end}
+                                                        value={draftPeriod.end}
                                                         onChange={e => {
                                                             const nextEnd = e.target.value;
-                                                            if (!nextEnd) return;
-                                                            setCustomPeriodsByCustomer(prev => ({
+                                                            setPeriodDraftsByCustomer(prev => ({
                                                                 ...prev,
-                                                                [c]: { start: (prev[c]?.start || activePeriod.start), end: nextEnd }
+                                                                [c]: { start: (prev[c]?.start ?? activePeriod.start), end: nextEnd }
                                                             }));
                                                         }}
-                                                        className="px-3 py-1.5 bg-white border border-amber-300 rounded-xl font-mono text-xs font-bold text-slate-800"
+                                                        onBlur={e => commitPeriodDraft(draftPeriod.start, e.target.value)}
+                                                        onKeyDown={e => { if (e.key === 'Enter') commitPeriodDraft(draftPeriod.start, (e.target as HTMLInputElement).value); }}
+                                                        className={`px-3 py-1.5 bg-white border rounded-xl font-mono text-xs font-bold text-slate-800 ${isDraftRangeInvalid ? 'border-rose-400' : 'border-amber-300'}`}
                                                     />
+                                                    <button
+                                                        type="button"
+                                                        disabled={isDraftRangeInvalid}
+                                                        onClick={() => commitPeriodDraft(draftPeriod.start, draftPeriod.end)}
+                                                        className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 text-white rounded-xl text-[10px] font-black transition-all"
+                                                    >
+                                                        反映
+                                                    </button>
                                                 </div>
-                                                {latestEndInOrBeforeMonth && (
+                                                {isDraftRangeInvalid && (
+                                                    <span className="text-[10px] font-black text-rose-600">開始日は請求締日以前にしてください</span>
+                                                )}
+                                                {quickNextStart && quickNextEnd && (
                                                     <button
                                                         type="button"
                                                         onClick={() => {
+                                                            setPeriodDraftsByCustomer(prev => ({
+                                                                ...prev,
+                                                                [c]: { start: quickNextStart, end: quickNextEnd }
+                                                            }));
                                                             setCustomPeriodsByCustomer(prev => ({
                                                                 ...prev,
-                                                                [c]: {
-                                                                    start: shiftIsoDate(latestEndInOrBeforeMonth, 1),
-                                                                    end: monthLastDate
-                                                                }
+                                                                [c]: { start: quickNextStart, end: quickNextEnd }
                                                             }));
                                                         }}
                                                         className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[10px] font-black shadow-sm transition-all"
-                                                        title={`直前の締日(${latestEndInOrBeforeMonth})の翌日から月末(${monthLastDate})までをセットします`}
+                                                        title={`直前の締日(${latestEndInOrBeforeMonth})の翌日からその月の末日(${quickNextEnd})までをセットします`}
                                                     >
-                                                        前回の翌日({formatShortDate(shiftIsoDate(latestEndInOrBeforeMonth, 1))})〜月末({formatShortDate(monthLastDate)})
+                                                        前回の翌日({formatDateWithYear(quickNextStart)})〜月末({formatDateWithYear(quickNextEnd)})
                                                     </button>
                                                 )}
                                                 {customPeriodsByCustomer[c] && (
@@ -4728,6 +4850,11 @@ export const SlipManager: React.FC<{
                                                                 delete next[c];
                                                                 return next;
                                                             });
+                                                            setPeriodDraftsByCustomer(prev => {
+                                                                const next = { ...prev };
+                                                                delete next[c];
+                                                                return next;
+                                                            });
                                                         }}
                                                         className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 rounded-xl text-[10px] font-black transition-all"
                                                     >
@@ -4735,7 +4862,7 @@ export const SlipManager: React.FC<{
                                                     </button>
                                                 )}
                                                 <span className="text-[10px] font-bold text-amber-800/80 ml-auto">
-                                                    ※ 下の伝票一覧・合計額・発行ボタンすべてにこの期間が反映されます
+                                                    ※ 日付入力後に欄外クリックまたは「反映」で一覧・合計・発行ボタンに反映されます
                                                 </span>
                                             </div>
                                         )}
@@ -4754,27 +4881,33 @@ export const SlipManager: React.FC<{
                                                             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
                                                                 {(() => {
                                                                     const formattedSite = formatSiteName(sNameVal);
-                                                                    const siteCoversInMonth = slips
+                                                                    const allSiteCoversForSite = slips.filter(s =>
+                                                                        s.type === 'cover' &&
+                                                                        isSlipMatchingCustomer(s, c, matchedCustObj) &&
+                                                                        s.constructionName === formattedSite &&
+                                                                        storage.hasInvoiceSnapshot(s)
+                                                                    );
+                                                                    const siteCoversInMonth = allSiteCoversForSite
                                                                         .filter(s => {
-                                                                            if (s.type !== 'cover') return false;
-                                                                            if (!isSlipMatchingCustomer(s, c, matchedCustObj)) return false;
-                                                                            if (s.constructionName !== formattedSite) return false;
-                                                                            if (!storage.hasInvoiceSnapshot(s)) return false;
                                                                             const p = getCoverPeriod(s);
                                                                             if (p) return p.end.startsWith(targetMonth);
                                                                             return Boolean(s.slipNumber?.startsWith(`DET-${targetMonth.replace('-', '')}-`));
                                                                         })
                                                                         .sort((a, b) => (getCoverPeriod(a)?.end || '').localeCompare(getCoverPeriod(b)?.end || ''));
-                                                                    const matchingSiteCoverForActive = siteCoversInMonth.find(s => {
+                                                                    const matchingSiteCoverForActive = allSiteCoversForSite.find(s => {
                                                                         const p = getCoverPeriod(s);
                                                                         return Boolean(p && p.start === activePeriod.start && p.end === activePeriod.end);
                                                                     });
+                                                                    // 終了日だけ同じ既存現場控えがある場合も上書き前に確認窓を出す（QA id=252 1つ目）
+                                                                    const sameEndSiteCover = !matchingSiteCoverForActive
+                                                                        ? allSiteCoversForSite.find(s => getCoverPeriod(s)?.end === activePeriod.end)
+                                                                        : undefined;
                                                                     return (
                                                                         <>
                                                                             {siteCoversInMonth.map(sc => {
                                                                                 const scP = getCoverPeriod(sc);
                                                                                 const scSavedStr = new Date(sc.snapshotSavedAt || sc.updatedAt || sc.createdAt).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-                                                                                const scEndLabel = scP ? `${formatShortDate(scP.end)}締 ` : '';
+                                                                                const scEndLabel = scP ? `${formatDateWithYear(scP.end)}締 ` : '';
                                                                                 return (
                                                                                     <button
                                                                                         key={sc.id}
@@ -4801,11 +4934,20 @@ export const SlipManager: React.FC<{
                                                                                         handleInvoiceIssuance(c, sNameVal, slipList, { reissueCover: matchingSiteCoverForActive });
                                                                                         return;
                                                                                     }
+                                                                                    if (sameEndSiteCover) {
+                                                                                        const oldP = getCoverPeriod(sameEndSiteCover);
+                                                                                        const oldStr = oldP ? `${oldP.start}〜${oldP.end}` : (sameEndSiteCover.date || '');
+                                                                                        const ok = window.confirm(
+                                                                                            `同じ請求締日（${activePeriod.end}）の現場明細控え（${sameEndSiteCover.slipNumber || '現場控え'} / ${oldStr}）がすでに保存されています。\n\n` +
+                                                                                            `新しい期間（${activePeriod.start}〜${activePeriod.end}）で上書き更新してよろしいですか？`
+                                                                                        );
+                                                                                        if (!ok) return;
+                                                                                    }
                                                                                     handleInvoiceIssuance(c, sNameVal, slipList);
                                                                                 }}
                                                                                 className={`flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl text-[10px] font-black shadow-md transition-all active:scale-95 ${isInvoiceSnapshotBusy ? 'opacity-60 cursor-wait' : ''}`}
                                                                             >
-                                                                                {isInvoiceSnapshotBusy ? '保存中...' : (matchingSiteCoverForActive ? `現場明細を再作成 (${formatShortDate(activePeriod.end)}締)` : '現場別明細発行')}
+                                                                                {isInvoiceSnapshotBusy ? '保存中...' : (matchingSiteCoverForActive ? `現場明細を再作成 (${formatDateWithYear(activePeriod.end)}締)` : '現場別明細発行')}
                                                                             </button>
                                                                         </>
                                                                     );

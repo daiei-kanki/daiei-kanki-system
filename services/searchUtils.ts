@@ -251,13 +251,10 @@ export const resolveCustomerBillingPeriod = (params: {
     }
 
     if (customPeriod && ISO_DATE_RE.test(customPeriod.start) && ISO_DATE_RE.test(customPeriod.end) && customPeriod.start <= customPeriod.end) {
-        const token = getInvoicePeriodToken(customPeriod.end, closingDay);
-        const expectedSlipNo = `INV-${token}`;
+        // 開始日と終了日の両方が一致する既存表紙だけを再作成対象とする（終了日だけ同じ場合は重複チェックで止める・QA id=252 1つ目）
         const matched = customerGlobalCovers.find(c => {
             const p = getCoverPeriod(c);
-            if (p && p.start === customPeriod.start && p.end === customPeriod.end) return true;
-            // 通常番号(INV-YYYYMM)が一致しても、別締日の表紙（例: 12/15締めのINV-202612 vs 12/16〜12/20指定）は別請求書として扱う
-            return Boolean(c.slipNumber === expectedSlipNo && p && p.end === customPeriod.end);
+            return Boolean(p && p.start === customPeriod.start && p.end === customPeriod.end);
         });
         return {
             start: customPeriod.start,
@@ -338,7 +335,9 @@ export const findOverlappingGlobalCovers = <T extends BillingCoverLike>(
 };
 
 /**
- * 今回の開始日の前日に終わる一括表紙から前回御請求額を取得し、見つからない場合は暦の前月番号(INV-YYYYMM)へフォールバックします（No.124）。
+ * 前回御請求額の元となる直前の一括表紙を返します（No.124 / QA id=252 2つ目）。
+ * - 今回の開始日(start)より前に終わる一括表紙のうち、終了日が最も新しいものを採用する
+ * - ただし、その終了日が「今回の終了日(end)の暦の前月1日」より前であれば、間の月が未発行とみなして使わず undefined（0円）を返す
  */
 export const findPreviousBillingCover = <T extends BillingCoverLike>(params: {
     start: string;
@@ -347,23 +346,25 @@ export const findPreviousBillingCover = <T extends BillingCoverLike>(params: {
     excludeCoverId?: string | null;
 }): T | undefined => {
     const { start, end, customerGlobalCovers, excludeCoverId } = params;
-    const candidates = customerGlobalCovers.filter(c => !(excludeCoverId && c.id && c.id === excludeCoverId));
+    if (!ISO_DATE_RE.test(start) || !ISO_DATE_RE.test(end)) return undefined;
 
-    // 1. 今回の開始日の前日に終わる一括表紙を最優先で探す（12/15締→12/31締→1/20締の連鎖）
-    const expectedPrevEnd = shiftIsoDate(start, -1);
-    const exactPrev = candidates
-        .filter(c => getCoverPeriod(c)?.end === expectedPrevEnd)
-        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
-    if (exactPrev) return exactPrev;
+    const [ey, em] = end.slice(0, 7).split('-').map(Number);
+    const [py, pm] = em === 1 ? [ey - 1, 12] : [ey, em - 1];
+    const minAllowedEnd = `${py}-${String(pm).padStart(2, '0')}-01`;
 
-    // 2. フォールバック: 終了日の暦の前月番号 (INV-YYYYMM)
-    if (ISO_DATE_RE.test(end)) {
-        const [ey, em] = end.slice(0, 7).split('-').map(Number);
-        const [py, pm] = em === 1 ? [ey - 1, 12] : [ey, em - 1];
-        const prevInvSlipNumber = `INV-${py}${String(pm).padStart(2, '0')}`;
-        return candidates.find(c => c.slipNumber === prevInvSlipNumber);
+    let best: { cover: T; end: string; createdAt: number } | null = null;
+    for (const c of customerGlobalCovers) {
+        if (excludeCoverId && c.id && c.id === excludeCoverId) continue;
+        const p = getCoverPeriod(c);
+        if (!p || p.end >= start) continue;
+        const created = c.createdAt || 0;
+        if (!best || p.end > best.end || (p.end === best.end && created > best.createdAt)) {
+            best = { cover: c, end: p.end, createdAt: created };
+        }
     }
-    return undefined;
+
+    if (!best || best.end < minAllowedEnd) return undefined;
+    return best.cover;
 };
 
 /**
