@@ -213,12 +213,98 @@ export interface BillingCoverLike {
     paymentReceived?: number;
 }
 
+export interface CustomerPeriodTab {
+    start: string;
+    end: string;
+    kind: 'issued' | 'unbilled_remainder' | 'custom' | 'regular';
+    cover?: BillingCoverLike;
+}
+
+/**
+ * 対象月(targetMonth)における顧客の「期間切り替えタブ一覧」を生成します（No.124 続き・田中さんUX改善）。
+ * - 対象月に終了する既存一括表紙をすべてタブ化（例: 11/21〜12/15 発行済）
+ * - 対象月内の最新表紙が通常締日より前に終わっている場合（例: 20日締めで12/15締め済）、
+ *   後半の未発行期間（12/16〜12/31）タブを自動追加して1クリック切替可能にする
+ */
+export const buildCustomerPeriodTabs = (params: {
+    targetMonth: string;
+    closingDay?: number;
+    customerGlobalCovers: BillingCoverLike[];
+    customPeriod?: { start: string; end: string } | null;
+}): CustomerPeriodTab[] => {
+    const { targetMonth, closingDay, customerGlobalCovers, customPeriod } = params;
+    const base = getBillingPeriod(targetMonth, closingDay);
+    const monthEnd = getBillingPeriod(targetMonth, 99).end;
+
+    const coversInMonth = customerGlobalCovers
+        .map(c => ({ cover: c, period: getCoverPeriod(c) }))
+        .filter((x): x is { cover: BillingCoverLike; period: { start: string; end: string } } =>
+            Boolean(x.period && x.period.end.startsWith(targetMonth))
+        )
+        .sort((a, b) => a.period.end.localeCompare(b.period.end));
+
+    const tabs: CustomerPeriodTab[] = coversInMonth.map(x => ({
+        start: x.period.start,
+        end: x.period.end,
+        kind: 'issued',
+        cover: x.cover
+    }));
+
+    if (coversInMonth.length > 0) {
+        const latestInMonthEnd = coversInMonth[coversInMonth.length - 1].period.end;
+        // 早期締め（例: 20日締めの取引先が12/15で締めた）で、まだその月の後半が残っている場合は未発行タブを横に並べる
+        if (latestInMonthEnd < base.end && latestInMonthEnd < monthEnd) {
+            const remStart = shiftIsoDate(latestInMonthEnd, 1);
+            tabs.push({
+                start: remStart,
+                end: monthEnd,
+                kind: 'unbilled_remainder'
+            });
+        }
+    } else {
+        // 対象月に終了する表紙がまだ無い場合は、通常期間（前回途中締めがあれば翌日〜）を1タブとして表示
+        let latestMidEnd: string | null = null;
+        for (const c of customerGlobalCovers) {
+            const p = getCoverPeriod(c);
+            if (!p) continue;
+            if (p.end >= base.start && p.end < base.end) {
+                if (!latestMidEnd || p.end > latestMidEnd) latestMidEnd = p.end;
+            }
+        }
+        tabs.push({
+            start: latestMidEnd ? shiftIsoDate(latestMidEnd, 1) : base.start,
+            end: base.end,
+            kind: 'regular'
+        });
+    }
+
+    if (
+        customPeriod &&
+        ISO_DATE_RE.test(customPeriod.start) &&
+        ISO_DATE_RE.test(customPeriod.end) &&
+        customPeriod.start <= customPeriod.end
+    ) {
+        const alreadyListed = tabs.some(t => t.start === customPeriod.start && t.end === customPeriod.end);
+        if (!alreadyListed) {
+            tabs.push({
+                start: customPeriod.start,
+                end: customPeriod.end,
+                kind: 'custom'
+            });
+        }
+    }
+
+    return tabs;
+};
+
 /**
  * 対象月・締め日・既存の全現場一括表紙・任意期間指定から、実際に集計・発行に使う期間を解決します（No.124）。
  * 優先順位:
  *  1. 明示的な再作成対象表紙(reissueCover) → その表紙の期間
- *  2. ユーザーが画面で指定した任意期間(customPeriod) → その指定期間
- *  3. 対象月の通常番号(INV-YYYYMM)の表紙が既に存在する → その表紙の期間（12/15締め済みのINV-202612等を維持）
+ *  2. ユーザーが画面で指定・選択した期間(customPeriod) → その期間（両端一致の既存表紙があれば再作成対象）
+ *  3. 対象月に終了する表紙がある場合:
+ *     - 早期締め（最新表紙の終了日 < 通常締日 かつ < 月末）なら、後半の未発行期間（翌日〜月末）を既定表示（例: 12/15締済→12/16〜12/31をすぐ確認可）
+ *     - それ以外は対象月内の最新表紙（通常月なら INV-YYYYMM と同一）
  *  4. 通常の締め期間(getBillingPeriod)。ただし通常期間の途中に終わる既存表紙がある場合はその翌日から開始（1月分→1/1〜1/20）
  */
 export const resolveCustomerBillingPeriod = (params: {
@@ -232,6 +318,7 @@ export const resolveCustomerBillingPeriod = (params: {
     end: string;
     invoiceDate: string;
     isCustomSelected: boolean;
+    isUnbilledRemainderDefault?: boolean;
     adjustedFromPrevCover?: BillingCoverLike;
     matchedExistingCover?: BillingCoverLike;
 } => {
@@ -260,27 +347,43 @@ export const resolveCustomerBillingPeriod = (params: {
             start: customPeriod.start,
             end: customPeriod.end,
             invoiceDate: customPeriod.end,
-            isCustomSelected: true,
+            isCustomSelected: !matched,
             matchedExistingCover: matched
         };
     }
 
-    const regularSlipNo = `INV-${targetMonth.replace('-', '')}`;
-    const existingRegularCover = customerGlobalCovers.find(c => c.slipNumber === regularSlipNo);
-    if (existingRegularCover) {
-        const p = getCoverPeriod(existingRegularCover);
-        if (p) {
+    const base = getBillingPeriod(targetMonth, closingDay);
+    const monthEnd = getBillingPeriod(targetMonth, 99).end;
+
+    const coversInMonth = customerGlobalCovers
+        .map(c => ({ cover: c, period: getCoverPeriod(c) }))
+        .filter((x): x is { cover: BillingCoverLike; period: { start: string; end: string } } =>
+            Boolean(x.period && x.period.end.startsWith(targetMonth))
+        )
+        .sort((a, b) => a.period.end.localeCompare(b.period.end));
+
+    if (coversInMonth.length > 0) {
+        const latestInMonth = coversInMonth[coversInMonth.length - 1];
+        // 早期締め済み（例: 20日締めで12/15締め済）かつ後半未発行なら、後半期間(12/16〜12/31)を既定で開く
+        if (latestInMonth.period.end < base.end && latestInMonth.period.end < monthEnd) {
             return {
-                start: p.start,
-                end: p.end,
-                invoiceDate: p.end,
+                start: shiftIsoDate(latestInMonth.period.end, 1),
+                end: monthEnd,
+                invoiceDate: monthEnd,
                 isCustomSelected: false,
-                matchedExistingCover: existingRegularCover
+                isUnbilledRemainderDefault: true,
+                adjustedFromPrevCover: latestInMonth.cover
             };
         }
+        return {
+            start: latestInMonth.period.start,
+            end: latestInMonth.period.end,
+            invoiceDate: latestInMonth.period.end,
+            isCustomSelected: false,
+            matchedExistingCover: latestInMonth.cover
+        };
     }
 
-    const base = getBillingPeriod(targetMonth, closingDay);
     // 通常期間の途中（base.start <= cover.end < base.end）で終わる既存表紙があれば、その翌日から開始して二重請求を防ぐ
     let latestMidCover: { cover: BillingCoverLike; end: string } | null = null;
     for (const c of customerGlobalCovers) {
@@ -363,7 +466,10 @@ export const findPreviousBillingCover = <T extends BillingCoverLike>(params: {
         }
     }
 
-    if (!best || best.end < minAllowedEnd) return undefined;
+    if (!best) return undefined;
+    // 今回の開始日のちょうど前日に終わる一括表紙は、2か月分を1枚にまとめる場合でも古さに関係なく使う（QA id=257 4つ目）
+    if (best.end === shiftIsoDate(start, -1)) return best.cover;
+    if (best.end < minAllowedEnd) return undefined;
     return best.cover;
 };
 

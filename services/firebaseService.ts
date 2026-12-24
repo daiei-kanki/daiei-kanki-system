@@ -877,28 +877,19 @@ export const loadInvoiceSnapshotPages = async (cover: Slip): Promise<Slip[]> => 
 };
 
 /**
- * 請求書表紙の金額項目（前回御請求額・御入金額・繰越・合計等）のみを更新する（No.123）
+ * 請求書表紙の金額項目（前回御請求額・御入金額・繰越・合計等）のみを更新する（No.123 / QA id=257）
  * - snapshotPages を一切書き直さないため高速かつ 1MiB 上限超過を防ぐ
+ * - 別端末で取り消された表紙を誤って再作成しないよう updateDoc のみを使用し、不在時はエラーを返して画面に赤帯表示する
  */
 export const updateInvoiceCoverFields = async (
     coverId: string,
     updates: Partial<Slip>,
-    fallbackCover?: Partial<Slip>
+    _fallbackCover?: Partial<Slip>
 ) => {
     const { snapshotPages: _sp, id: _id, ...safeUpdates } = updates as any;
     const cleanUpdates = removeUndefined(safeUpdates);
     const docRef = doc(db, COLLECTIONS.SLIPS, coverId);
-    try {
-        await updateDoc(docRef, { ...cleanUpdates, updatedAt: Date.now() });
-    } catch (err: any) {
-        if (err?.code === 'not-found' && fallbackCover) {
-            const { snapshotPages: _fsp, id: _fid, ...safeFallback } = fallbackCover as any;
-            const sanitized = sanitizeData({ ...safeFallback, ...cleanUpdates });
-            await setDoc(docRef, { ...sanitized, updatedAt: Date.now() }, { merge: true });
-            return;
-        }
-        throw err;
-    }
+    await updateDoc(docRef, { ...cleanUpdates, updatedAt: Date.now() });
 };
 
 /**

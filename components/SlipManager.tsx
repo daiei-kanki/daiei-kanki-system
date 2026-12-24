@@ -23,7 +23,8 @@ import {
     resolveCustomerBillingPeriod,
     findOverlappingGlobalCovers,
     findPreviousBillingCover,
-    findLatestGlobalCover
+    findLatestGlobalCover,
+    buildCustomerPeriodTabs
 } from '../services/searchUtils';
 import { parseReturnMemo } from '../services/geminiService';
 
@@ -40,6 +41,45 @@ const EMPTY_COMPANY_INFO: AppSettings = {
     invoiceNumber: "",
     categories: [],
     banks: []
+};
+
+const HISTORY_CUSTOM_PERIODS_STORAGE_KEY = 'corexia_history_custom_periods_v1';
+
+const loadPersistedCustomPeriods = (month: string): Record<string, { start: string; end: string }> => {
+    try {
+        if (typeof window === 'undefined' || !window.localStorage) return {};
+        const raw = window.localStorage.getItem(HISTORY_CUSTOM_PERIODS_STORAGE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        const byMonth = parsed && typeof parsed === 'object' ? parsed[month] : null;
+        if (!byMonth || typeof byMonth !== 'object') return {};
+        const cleaned: Record<string, { start: string; end: string }> = {};
+        Object.entries(byMonth).forEach(([k, v]: [string, any]) => {
+            if (v && typeof v.start === 'string' && typeof v.end === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.start) && /^\d{4}-\d{2}-\d{2}$/.test(v.end) && v.start <= v.end) {
+                cleaned[k] = { start: v.start, end: v.end };
+            }
+        });
+        return cleaned;
+    } catch {
+        return {};
+    }
+};
+
+const savePersistedCustomPeriods = (month: string, periods: Record<string, { start: string; end: string }>) => {
+    try {
+        if (typeof window === 'undefined' || !window.localStorage) return;
+        const raw = window.localStorage.getItem(HISTORY_CUSTOM_PERIODS_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        const nextAll = (parsed && typeof parsed === 'object') ? { ...parsed } : {};
+        if (Object.keys(periods).length > 0) {
+            nextAll[month] = periods;
+        } else {
+            delete nextAll[month];
+        }
+        window.localStorage.setItem(HISTORY_CUSTOM_PERIODS_STORAGE_KEY, JSON.stringify(nextAll));
+    } catch {
+        // ignore storage errors
+    }
 };
 
 const generateId = () => {
@@ -1203,13 +1243,20 @@ export const SlipManager: React.FC<{
     const [targetMonth, setTargetMonth] = useState<string>(getTodayJSTMonthString());
     const [historySearchQuery, setHistorySearchQuery] = useState('');
     const [expandedCustomers, setExpandedCustomers] = useState<Set<string>>(new Set<string>());
-    const [customPeriodsByCustomer, setCustomPeriodsByCustomer] = useState<Record<string, { start: string; end: string }>>({});
+    const [customPeriodsByCustomer, setCustomPeriodsByCustomer] = useState<Record<string, { start: string; end: string }>>(() =>
+        loadPersistedCustomPeriods(getTodayJSTMonthString())
+    );
     const [periodDraftsByCustomer, setPeriodDraftsByCustomer] = useState<Record<string, { start: string; end: string }>>({});
     const [periodEditorOpenCustomer, setPeriodEditorOpenCustomer] = useState<string | null>(null);
     const [showCustomAddCustomerBar, setShowCustomAddCustomerBar] = useState(false);
     const [customAddCustomerName, setCustomAddCustomerName] = useState('');
     const [customAddStart, setCustomAddStart] = useState('');
     const [customAddEnd, setCustomAddEnd] = useState('');
+
+    // 選択した対象期間を月ごとにブラウザ保存し、画面を閉じ直しても維持する（No.124 続き・田中さんUX改善）
+    useEffect(() => {
+        savePersistedCustomPeriods(targetMonth, customPeriodsByCustomer);
+    }, [targetMonth, customPeriodsByCustomer]);
     const [isAdminUnlocked, setIsAdminUnlocked] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const savingLockRef = useRef(false);
@@ -2741,7 +2788,7 @@ export const SlipManager: React.FC<{
                 });
             }
 
-            // 1. 期間重複チェック（1日でも重なれば発行前に停止して重なる請求書を表示・QA id=252 6つ目）
+            // 1. 期間重複チェック（1日でも重なれば発行前に停止して重なる請求書を表示・QA id=257 3つ目）
             const overlaps = findOverlappingGlobalCovers(start, end, customerGlobalCovers, existingGlobalCover?.id);
             if (overlaps.length > 0) {
                 const overlapLines = overlaps
@@ -2749,12 +2796,15 @@ export const SlipManager: React.FC<{
                     .join('\n');
                 const latestOverlapEnd = overlaps[overlaps.length - 1].period.end;
                 const suggestedStart = shiftIsoDate(latestOverlapEnd, 1);
+                const canSuggestStart = overlaps.every(o => o.period.end < end && o.period.start <= start);
+                const guidance = canSuggestStart
+                    ? `「期間指定」から、開始日を前の請求締日の翌日（${suggestedStart}）へ直して発行してください。\n※ まだお客様へ渡していない最新の請求書に限り、「取消」で消してから出し直すこともできます（すでにお客様へ渡した請求書は取り消さないでください）。`
+                    : `まだお客様へ渡していない請求書であれば、対象月をその請求書の終わりの日の月にして、控えの右の「取消」を押してから正しい期間で出し直してください（すでにお客様へ渡した請求書は取り消さないでください）。`;
                 alert(
                     `⚠️ すでに発行済みの請求書と期間が重なっているため発行できません（二重請求防止）。\n\n` +
                     `指定期間: ${start} 〜 ${end}\n` +
                     `【重なっている請求書】\n${overlapLines}\n\n` +
-                    `「期間指定」から、開始日を前の請求締日の翌日（${suggestedStart}）へ直して発行してください。\n` +
-                    `※ まだお客様へ渡していない最新の請求書に限り、「取消」で消してから出し直すこともできます（すでにお客様へ渡した請求書は取り消さないでください）。`
+                    guidance
                 );
                 return;
             }
@@ -2947,6 +2997,25 @@ export const SlipManager: React.FC<{
 
             const carriedFwd = prevBilling - payRec;
             const currentGrandTotal = carriedFwd + totalNet + totalTax;
+
+            // 新規の一括請求書を発行する前に、番号・期間・前回御請求額を確認表示（未来日の警告含む・QA id=257 1つ目）
+            if (!existingGlobalCover) {
+                const todayStr = getTodayJSTString();
+                const futureWarn = end > todayStr
+                    ? `\n⚠️ 請求締日（${end}）が今日（${todayStr}）より後の日付になっています。年・月日に間違いがないかご確認ください。\n`
+                    : '';
+                const ok = window.confirm(
+                    `以下の内容で一括請求書を発行しますか？\n\n` +
+                    `取引先: ${cName}\n` +
+                    `請求書番号: ${globalSlipNumber}\n` +
+                    `対象期間: ${start} 〜 ${end}\n` +
+                    `前回御請求額: ¥${prevBilling.toLocaleString()}\n` +
+                    `今回売上額: ¥${totalNet.toLocaleString()}（消費税: ¥${totalTax.toLocaleString()}）\n` +
+                    `今回御請求額: ¥${currentGrandTotal.toLocaleString()}` +
+                    futureWarn
+                );
+                if (!ok) return;
+            }
 
             const coverData: Omit<Slip, 'id'> = {
                 customerName: cName,
@@ -3237,6 +3306,19 @@ export const SlipManager: React.FC<{
         try {
             await storage.deleteInvoiceCoverWithSnapshots(cover.id);
             delete latestCoverInputRef.current[cover.id];
+            // 取消後は日付入力欄と期間札を既定の期間へそろえる（QA id=257 5つ目）
+            setCustomPeriodsByCustomer(prev => {
+                if (!(cName in prev)) return prev;
+                const next = { ...prev };
+                delete next[cName];
+                return next;
+            });
+            setPeriodDraftsByCustomer(prev => {
+                if (!(cName in prev)) return prev;
+                const next = { ...prev };
+                delete next[cName];
+                return next;
+            });
         } catch (err: any) {
             console.error('Failed to cancel latest invoice cover:', err);
             alert(`請求書の取り消しに失敗しました。\n\n詳細: ${err?.message || String(err)}`);
@@ -4418,8 +4500,9 @@ export const SlipManager: React.FC<{
                                             type="month"
                                             value={targetMonth}
                                             onChange={e => {
-                                                setTargetMonth(e.target.value);
-                                                setCustomPeriodsByCustomer({});
+                                                const nextMonth = e.target.value;
+                                                setTargetMonth(nextMonth);
+                                                setCustomPeriodsByCustomer(loadPersistedCustomPeriods(nextMonth));
                                                 setPeriodDraftsByCustomer({});
                                                 setPeriodEditorOpenCustomer(null);
                                             }}
@@ -4505,9 +4588,9 @@ export const SlipManager: React.FC<{
                                         </select>
                                         <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
                                             <span>開始日</span>
-                                            <input type="date" value={customAddStart} onChange={e => setCustomAddStart(e.target.value)} className="px-2.5 py-1.5 bg-white border border-indigo-200 rounded-xl font-mono text-xs font-bold" />
+                                            <input type="date" max="9999-12-31" value={customAddStart} onChange={e => setCustomAddStart(e.target.value)} className="px-2.5 py-1.5 bg-white border border-indigo-200 rounded-xl font-mono text-xs font-bold" />
                                             <span>〜 請求締日</span>
-                                            <input type="date" value={customAddEnd} onChange={e => setCustomAddEnd(e.target.value)} className="px-2.5 py-1.5 bg-white border border-indigo-200 rounded-xl font-mono text-xs font-bold" />
+                                            <input type="date" max="9999-12-31" value={customAddEnd} onChange={e => setCustomAddEnd(e.target.value)} className="px-2.5 py-1.5 bg-white border border-indigo-200 rounded-xl font-mono text-xs font-bold" />
                                         </div>
                                         <button
                                             type="button"
@@ -4517,6 +4600,10 @@ export const SlipManager: React.FC<{
                                                     return alert('開始日は請求締日以前にしてください。');
                                                 }
                                                 setCustomPeriodsByCustomer(prev => ({
+                                                    ...prev,
+                                                    [customAddCustomerName]: { start: customAddStart, end: customAddEnd }
+                                                }));
+                                                setPeriodDraftsByCustomer(prev => ({
                                                     ...prev,
                                                     [customAddCustomerName]: { start: customAddStart, end: customAddEnd }
                                                 }));
@@ -4620,6 +4707,14 @@ export const SlipManager: React.FC<{
                                         return { count: hiddenCount, dates: sortedDates };
                                     })();
 
+                                    const periodTabs = buildCustomerPeriodTabs({
+                                        targetMonth,
+                                        closingDay: custClosingDay,
+                                        customerGlobalCovers,
+                                        customPeriod: customPeriodsByCustomer[c] || null
+                                    });
+                                    const isMultiPeriodTabs = periodTabs.length > 1;
+
                                     return (
                                     <div key={c} className="bg-white rounded-[2.5rem] shadow-sm border overflow-hidden">
                                         <div className="p-5 bg-slate-900 text-white flex flex-col gap-3 cursor-pointer" onClick={() => setExpandedCustomers(prev => { const n = new Set(prev); n.has(c) ? n.delete(c) : n.add(c); return n; })}>
@@ -4627,11 +4722,52 @@ export const SlipManager: React.FC<{
                                                 <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                                                     <Building2 size={24} className="text-emerald-400 shrink-0" />
                                                     <h3 className="text-lg md:text-xl font-black truncate">{c}</h3>
-                                                    <span className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-black border whitespace-nowrap ${activePeriod.isCustomSelected ? 'bg-amber-400/20 text-amber-300 border-amber-400/40' : activePeriod.adjustedFromPrevCover ? 'bg-sky-400/20 text-sky-300 border-sky-400/40' : 'bg-white/10 text-slate-300 border-white/15'}`}>
-                                                        {activePeriod.isCustomSelected ? '指定期間: ' : '対象期間: '}
-                                                        {formatDateWithYear(activePeriod.start)}〜{formatDateWithYear(activePeriod.end)}
-                                                        {activePeriod.adjustedFromPrevCover ? ' (前回翌日〜)' : ''}
-                                                    </span>
+                                                    {isMultiPeriodTabs ? (
+                                                        <div className="flex flex-wrap items-center gap-1.5" onClick={e => e.stopPropagation()}>
+                                                            {periodTabs.map(tab => {
+                                                                const isTabActive = tab.start === activePeriod.start && tab.end === activePeriod.end;
+                                                                const tabTag = tab.kind === 'issued'
+                                                                    ? '発行済'
+                                                                    : tab.kind === 'unbilled_remainder'
+                                                                        ? '未発行'
+                                                                        : tab.kind === 'custom'
+                                                                            ? '指定'
+                                                                            : '';
+                                                                return (
+                                                                    <button
+                                                                        key={`${tab.start}_${tab.end}`}
+                                                                        type="button"
+                                                                        onClick={() => {
+                                                                            setCustomPeriodsByCustomer(prev => ({
+                                                                                ...prev,
+                                                                                [c]: { start: tab.start, end: tab.end }
+                                                                            }));
+                                                                            setPeriodDraftsByCustomer(prev => ({
+                                                                                ...prev,
+                                                                                [c]: { start: tab.start, end: tab.end }
+                                                                            }));
+                                                                        }}
+                                                                        className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-black border whitespace-nowrap transition-all ${
+                                                                            isTabActive
+                                                                                ? (tab.kind === 'issued'
+                                                                                    ? 'bg-sky-400 text-slate-950 border-sky-300 shadow-md'
+                                                                                    : 'bg-amber-400 text-slate-950 border-amber-300 shadow-md')
+                                                                                : 'bg-white/10 hover:bg-white/20 text-slate-200 border-white/20'
+                                                                        }`}
+                                                                        title={`クリックして対象期間 ${tab.start}〜${tab.end} の伝票一覧・合計・発行ボタンへ切り替えます`}
+                                                                    >
+                                                                        対象期間: {formatDateWithYear(tab.start)}〜{formatDateWithYear(tab.end)}{tabTag ? ` (${tabTag})` : ''}
+                                                                    </button>
+                                                                );
+                                                            })}
+                                                        </div>
+                                                    ) : (
+                                                        <span className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-black border whitespace-nowrap ${activePeriod.isCustomSelected ? 'bg-amber-400/20 text-amber-300 border-amber-400/40' : activePeriod.adjustedFromPrevCover ? 'bg-sky-400/20 text-sky-300 border-sky-400/40' : 'bg-white/10 text-slate-300 border-white/15'}`}>
+                                                            {activePeriod.isCustomSelected ? '指定期間: ' : '対象期間: '}
+                                                            {formatDateWithYear(activePeriod.start)}〜{formatDateWithYear(activePeriod.end)}
+                                                            {activePeriod.adjustedFromPrevCover ? ' (前回翌日〜)' : ''}
+                                                        </span>
+                                                    )}
                                                     {isAdminUnlocked && (
                                                         <div className="px-3 py-1 bg-emerald-400/10 border border-emerald-400/20 rounded-full flex items-center gap-2 animate-in fade-in zoom-in duration-300">
                                                             <span className="text-[10px] font-black text-emerald-500/60 uppercase tracking-tighter">TOTAL:</span>
@@ -4692,7 +4828,7 @@ export const SlipManager: React.FC<{
                                                             ? '保存中...'
                                                             : activePeriod.matchedExistingCover
                                                                 ? `請求書を再作成 (${formatDateWithYear(activePeriod.end)}締)`
-                                                                : activePeriod.isCustomSelected
+                                                                : (activePeriod.isCustomSelected || activePeriod.isUnbilledRemainderDefault)
                                                                     ? `一括請求書を発行 (${formatDateWithYear(activePeriod.start)}〜${formatDateWithYear(activePeriod.end)})`
                                                                     : '一括請求書を発行'}
                                                     </button>
@@ -4710,8 +4846,25 @@ export const SlipManager: React.FC<{
                                                         const endLabel = covP ? formatDateWithYear(covP.end) : '';
                                                         const rangeTitle = covP ? `${cov.slipNumber}（${covP.start} 〜 ${covP.end}）` : (cov.slipNumber || '');
                                                         const hasSnap = storage.hasInvoiceSnapshot(cov);
+                                                        // 控え保存時刻より後に作成された該当期間の仮納品書・返品をカウント（QA id=257 2つ目）
+                                                        const addedAfterSnapCount = (cov.snapshotSavedAt && covP)
+                                                            ? archivedSlips.filter(sl => {
+                                                                if (sl.type !== 'provisional' && sl.type !== 'return') return false;
+                                                                if (!isSlipMatchingCustomer(sl, c, matchedCustObj)) return false;
+                                                                if ((sl.createdAt || 0) <= cov.snapshotSavedAt!) return false;
+                                                                if (sl.type === 'return') return sl.date >= covP.start && sl.date <= covP.end;
+                                                                if (Array.isArray(sl.items) && sl.items.length > 0) {
+                                                                    return sl.items.some(it => {
+                                                                        const eff = it.date || sl.date;
+                                                                        return eff >= covP.start && eff <= covP.end;
+                                                                    });
+                                                                }
+                                                                return sl.date >= covP.start && sl.date <= covP.end;
+                                                            }).length
+                                                            : 0;
                                                         return (
-                                                            <div key={cov.id} className="inline-flex items-center rounded-2xl overflow-hidden shadow-lg border border-amber-400/40 bg-amber-500/15">
+                                                            <div key={cov.id} className="inline-flex flex-wrap items-center gap-1.5">
+                                                            <div className="inline-flex items-center rounded-2xl overflow-hidden shadow-lg border border-amber-400/40 bg-amber-500/15">
                                                                 {hasSnap ? (
                                                                     <button
                                                                         type="button"
@@ -4757,6 +4910,15 @@ export const SlipManager: React.FC<{
                                                                     </button>
                                                                 )}
                                                             </div>
+                                                            {addedAfterSnapCount > 0 && (
+                                                                <span
+                                                                    className="px-2.5 py-1 rounded-xl bg-rose-500/20 border border-rose-400/50 text-rose-200 text-[10px] font-black whitespace-nowrap"
+                                                                    title={`この控え（${covSavedStr}保存）より後に、期間 ${covP?.start}〜${covP?.end} の伝票が ${addedAfterSnapCount} 枚増えています。まだお客様へ渡していなければ「再作成」で反映できます`}
+                                                                >
+                                                                    控えの後に{addedAfterSnapCount}枚増えています
+                                                                </span>
+                                                            )}
+                                                            </div>
                                                         );
                                                     })}
                                                 </div>
@@ -4783,6 +4945,7 @@ export const SlipManager: React.FC<{
                                                 <div className="flex items-center gap-1.5">
                                                     <input
                                                         type="date"
+                                                        max="9999-12-31"
                                                         value={draftPeriod.start}
                                                         onChange={e => {
                                                             const nextStart = e.target.value;
@@ -4798,6 +4961,7 @@ export const SlipManager: React.FC<{
                                                     <span className="text-xs font-black text-amber-800">〜</span>
                                                     <input
                                                         type="date"
+                                                        max="9999-12-31"
                                                         value={draftPeriod.end}
                                                         onChange={e => {
                                                             const nextEnd = e.target.value;
